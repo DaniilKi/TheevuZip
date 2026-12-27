@@ -29,8 +29,8 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
-# no paths of the build machine in the program
-trim-paths = "all"
+# The programs on the Releases page are built with Rust 1.101 and --config 'profile.release.trim-paths="all"', which
+# keeps the paths of the build machine out of them. It is not set here because older versions of Rust refuse it.
 
 # the same code and checks without the slow whole-program link: cargo test --profile quick
 [profile.quick]
