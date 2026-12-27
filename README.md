@@ -113,7 +113,8 @@ every result compared with the originals:
 | zstd -22 | 596 MB | 1113 s | 5.5 s | 1.0 / 0.1 GB |
 | 7-Zip -mx=9 | 574 MB | 356 s | 16 s | 1.6 / 0.3 GB |
 
-zstd 1.5.7 packed a tar of the folder, with the time of tar counted; 7-Zip 26.06. zstd -19 and -22 and 7-Zip ran once,
+zstd 1.5.7 packed a tar of the folder with `--long=27` added at every level (it looks back 128 MB, which often makes its
+archives smaller, and takes more memory); the time of tar is counted. 7-Zip 26.06. zstd -19 and -22 and 7-Zip ran once,
 the others three to five times (median).
 
 Folder by folder, archives in MB:
