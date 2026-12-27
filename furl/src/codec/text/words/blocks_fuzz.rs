@@ -3,9 +3,40 @@
 //! past either stops the test. `FUZZ_CASES` sets the number of cases (default 200,000).
 use super::*;
 
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(at: *mut u8, len: usize, prot: i32) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(at: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualProtect(at: *mut u8, len: usize, protect: u32, old: *mut u32) -> i32;
+}
+
+/// `len` bytes that may be read and written, with a page after them that may not be touched.
+#[cfg(not(windows))]
+unsafe fn mapping(len: usize) -> *mut u8 {
+    // SAFETY: a fresh private mapping, one page longer than used
+    unsafe {
+        let at = mmap(core::ptr::null_mut(), len + 4096, 3, 0x22, -1, 0);
+        assert!(at as isize != -1);
+        assert_eq!(mprotect(at.add(len), 4096, 0), 0);
+        at
+    }
+}
+#[cfg(windows)]
+unsafe fn mapping(len: usize) -> *mut u8 {
+    // SAFETY: fresh pages (reserve and commit, read and write), one page more than used; the last gets no access
+    unsafe {
+        let at = VirtualAlloc(core::ptr::null_mut(), len + 4096, 0x3000, 4);
+        assert!(!at.is_null());
+        let mut old = 0;
+        assert_ne!(VirtualProtect(at.add(len), 4096, 1, &mut old), 0);
+        at
+    }
 }
 
 /// A buffer that ends where a forbidden page begins.
@@ -16,11 +47,9 @@ struct Guarded {
 impl Guarded {
     fn new(most: usize) -> Self {
         let most = most.next_multiple_of(4096);
-        // SAFETY: a fresh private mapping, one page longer than used
+        // SAFETY: `end` is inside the mapping
         unsafe {
-            let at = mmap(core::ptr::null_mut(), most + 4096, 3, 0x22, -1, 0);
-            assert!(at as isize != -1);
-            assert_eq!(mprotect(at.add(most), 4096, 0), 0);
+            let at = mapping(most);
             Self { end: at.add(most), most }
         }
     }
