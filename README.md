@@ -46,21 +46,33 @@ Three switches for special cases, all for `unpack`: `--rename` changes names tha
 them; `--no-links` leaves out symbolic links, which Windows needs for archives that hold any; `--no-times` does not
 set change times, which the Linux program needs when it unpacks onto a Windows drive under WSL (`/mnt/c`).
 
-## New in this version
+## New in version 0.2.0
 
-Five kinds of file are now opened or coded in a better way. Each figure compares this version with the one before
-these additions, at level `-3` unless noted, on test files of our own choosing (development tests, December 2026).
-Your files will give other figures.
+- **SQLite databases** are taken apart page by page. Six databases that nobody had tuned for came out 33% smaller
+  in all at `-3` than with 0.1.0. They pack more slowly than before (one took 2.7 s instead of 0.6 s at `-2`).
+  Databases with pages of 512 bytes gain nothing.
+- **Folders that mix many kinds of files** come out smaller. One of 44 MB with pictures, notebooks and workbooks
+  shrank by 17% at `-3` and 19% at `-4`. In 0.1.0 such a folder could come out larger at `-3` than at `-2`.
+- **Less memory** for some folders: 60 large workbooks unpacked with 1.6 GB instead of 3.0 GB (8 threads, `-3`).
+- If a step that only saves space fails, the program goes on without it.
 
-| files | archive | notes |
-|---|---|---|
-| PNG pictures (80) | about 10% smaller | pixels are kept in a better form and the PNG is rebuilt exactly |
-| XLSX workbooks: large data tables from government sites | about 55% smaller | |
-| XLSX workbooks: a set of test workbooks, the 81 over 20 KB | about 16% smaller | about 14 to 15% over all 373 of the set |
-| small XLSX workbooks | nearly no gain | and they pack more slowly |
-| PDF files (270, three sets) | about 8 to 10% smaller | unpacking takes up to about 1.3 times as long |
-| Jupyter notebooks (48) | about 7% smaller | about 16% at `-4` |
-| camera raw photos | about 17% smaller | against the older archive format |
+**Version 0.1.0 cannot open archives made by 0.2.0**: it says so and stops. 0.2.0 opens the archives of 0.1.0.
+
+Other folders hardly change. Eleven folders without databases, 1,189 MB, from 0.1.0 to 0.2.0, the two versions timed
+in turns:
+
+| level | archive | pack time | unpack time |
+|---|---|---|---|
+| `-1` | 532.8 to 532.8 MB | +4% | +4% |
+| `-2` | 451.1 to 451.1 MB | +2% | +8% |
+| `-3` | 419.6 to 418.8 MB | -5% | +4% |
+| `-4` | 409.9 to 409.0 MB | -7% | +3% |
+
+The machine was busy, so differences in time as small as these mean little.
+
+What came with 0.1.0 (each against the program before it, at `-3`): PNG pictures about 10% smaller, large XLSX
+tables about 55% and small ones hardly at all, PDF files about 8 to 10%, Jupyter notebooks about 7%, camera raw
+photos about 17%. These are development tests on files of our own choosing. Your files will give other figures.
 
 What it costs:
 
@@ -69,11 +81,12 @@ What it costs:
 - A few files come out larger. Of the 270 PDF files, 4 grew by more than 0.5%: the worst by 17.5% at `-2`, 2.9% at
   `-3`. Of 84 notebooks that nobody had tuned for, 2 grew, by 4.2% and 2.6%. A very small folder of one PDF and one
   table came out about 25% larger.
-- Memory: with 16 threads we saw up to 2.3 GB while packing at `-3` and 4.1 GB at `-4`, and up to about 2 GB while
-  unpacking; with 8 threads up to about 2.6 GB while packing. The program also reserves more address space than it
-  uses: with 8 threads or more, a limit under 5 GB (`ulimit -v`) can stop it. `--threads 2` or `-1` needs less.
-- A folder with many PNG pictures, notebooks and workbooks together can come out larger at `-3` than at `-2` (8% in one
-  test of 44 MB), and larger than the same files packed apart. For such a folder try `-2` too.
+- A folder that mixes a large log with a small SQLite database can come out about 2% larger at `-3` than with 0.1.0.
+- Some folders of documents (PDF, Office) may pack more slowly than with 0.1.0: about a third in one rough test. The
+  folder of documents measured below did not.
+- Memory: with 16 threads we saw up to 2.9 GB while packing at `-3` and 4.2 GB at `-4` (60 large workbooks), and up
+  to 2.6 GB while unpacking at `-4`. The program also reserves more address space than it uses: with 8 threads or
+  more, a limit under 5 GB (`ulimit -v`) can stop it. `--threads 2` or `-1` needs less.
 
 ## The four levels
 
@@ -81,32 +94,51 @@ Add `-1`, `-2`, `-3` or `-4` after `pack`. A higher number works harder. Without
 
 | level | use it when | archive | pack | unpack | most memory seen, pack / unpack |
 |---|---|---|---|---|---|
-| `-1` | speed matters | 533 MB | 4.8 s | 2.7 s | 0.7 / 0.6 GB |
-| `-2` | a middle way | 451 MB | 18 s | 7.4 s | 2.2 / 1.2 GB |
-| `-3` | usual | 420 MB | 34 s | 7.8 s | 2.3 / 1.3 GB |
-| `-4` | size matters most; unpacking is much slower | 410 MB | 62 s | 45 s | 4.1 / 2.0 GB |
+| `-1` | speed matters | 648 MB | 8.6 s | 4.3 s | 0.6 / 0.6 GB |
+| `-2` | a middle way | 531 MB | 33 s | 13 s | 2.1 / 1.3 GB |
+| `-3` | usual | 494 MB | 69 s | 14 s | 2.3 / 1.3 GB |
+| `-4` | size matters most; unpacking is much slower | 483 MB | 116 s | 74 s | 3.9 / 2.0 GB |
 
-Measured with this program on 11 folders, 1,189 MB in all, from folder to archive and back, on a Ryzen 7 5700X with all
-16 threads, Linux under Windows (WSL2), 27 December 2026. Sizes and times are added up, memory is the largest seen.
-One of the times at `-1` was taken while something else ran. The same folders with other tools, every result compared
-with the originals:
+Measured with this program on 15 folders, 1,770 MB in all, from folder to archive and back, on a Ryzen 7 5700X with
+all 16 threads, Linux under Windows (WSL2), 27 December 2026. Sizes and times are added up, memory is the largest seen.
+**Other programs were using much of the processor during these tests**, so all times here, ours and the others', are
+longer than on a quiet machine and less exact. Sizes and memory are not affected. The same folders with other tools,
+every result compared with the originals:
 
 | tool | archive | pack | unpack | most memory seen, pack / unpack |
 |---|---|---|---|---|
-| zstd -3 | 551 MB | 2.2 s | 3.1 s | 0.2 / 0.1 GB |
-| zstd -9 | 526 MB | 6.7 s | 3.4 s | 0.5 / 0.1 GB |
-| zstd -19 | 494 MB | 270 s | 3.4 s | 0.6 / 0.1 GB |
-| zstd -22 | 492 MB | 528 s | 3.3 s | 1.0 / 0.1 GB |
-| 7-Zip -mx=9 | 475 MB | 181 s | 9.6 s | 1.6 / 0.3 GB |
+| zstd -3 | 679 MB | 4.4 s | 4.4 s | 0.2 / 0.1 GB |
+| zstd -9 | 643 MB | 12 s | 4.8 s | 0.5 / 0.1 GB |
+| zstd -19 | 599 MB | 474 s | 3.9 s | 0.6 / 0.1 GB |
+| zstd -22 | 596 MB | 1113 s | 5.5 s | 1.0 / 0.1 GB |
+| 7-Zip -mx=9 | 574 MB | 356 s | 16 s | 1.6 / 0.3 GB |
 
 zstd 1.5.7 packed a tar of the folder, with the time of tar counted; 7-Zip 26.06. zstd -19 and -22 and 7-Zip ran once,
 the others three to five times (median).
 
-The folders, each cut off at 150 MB: C headers, Python library, documentation, shared libraries, translations and
-kernel modules of an Ubuntu system; US government documents (govdocs1); JPEG photos (COCO); a Java runtime; Blender;
-Go. We used all of them while developing, so they lean towards TheevuZip, most of all the photos and the documents,
-where it opens what other tools leave closed. There was no folder of JSON, databases or video, where it does worse or
-no tool gains much. `tools/figures.sh` makes the same comparison on your own folders.
+Folder by folder, archives in MB:
+
+| folder | original | `-1` | `-3` | `-4` | zstd -9 | zstd -22 | 7-Zip -mx=9 |
+|---|---|---|---|---|---|---|---|
+| three SQLite databases | 151 | 33.2 | 14.6 | 14.3 | 34.1 | 28.3 | 23.5 |
+| two system logs | 150 | 7.1 | 4.4 | 4.1 | 11.3 | 7.7 | 7.9 |
+| JSON events | 150 | 12.0 | 7.1 | 6.8 | 9.3 | 7.3 | 7.6 |
+| documents, photos, Go, logs and a database together | 130 | 63.0 | 49.3 | 48.5 | 63.3 | 60.9 | 60.2 |
+| C headers | 23 | 3.8 | 3.0 | 2.8 | 3.8 | 3.3 | 3.2 |
+| Python library | 103 | 27.1 | 19.6 | 18.9 | 25.1 | 21.0 | 19.5 |
+| documentation | 52 | 26.0 | 14.6 | 13.5 | 25.3 | 24.8 | 24.7 |
+| shared libraries | 150 | 32.8 | 25.1 | 23.5 | 39.5 | 33.2 | 27.0 |
+| government documents (PDF, Office) | 150 | 93.5 | 71.9 | 69.5 | 92.9 | 90.1 | 89.6 |
+| JPEG photos | 150 | 148.3 | 125.5 | 125.5 | 148.4 | 147.9 | 148.2 |
+| a Java runtime | 150 | 40.3 | 24.9 | 23.2 | 38.1 | 32.5 | 28.9 |
+| Blender | 150 | 97.2 | 91.5 | 91.0 | 94.2 | 92.0 | 91.4 |
+| translations | 31 | 8.3 | 4.6 | 4.3 | 6.4 | 5.1 | 4.4 |
+| kernel modules | 80 | 19.1 | 15.5 | 14.9 | 19.2 | 17.3 | 16.1 |
+| Go | 150 | 36.4 | 22.7 | 21.9 | 32.4 | 24.3 | 22.2 |
+
+Each folder was cut off at about 150 MB. We used most of them while developing, so they lean towards TheevuZip, most
+of all the databases, the photos and the documents, where it opens what other tools leave closed. There was no folder
+of video, where no tool gains much. `tools/figures.sh` makes the same comparison on your own folders.
 
 With 8 GB of memory or less, close other programs before packing much data, or use `-1`.
 
@@ -115,12 +147,12 @@ With 8 GB of memory or less, close other programs before packing much data, or u
 - Folders that mix many kinds of files.
 - JPEG pictures and camera raw files (CR2, NEF, lossless DNG) are packed in a special way at `-2`, `-3` and `-4`
   and come back byte for byte. In our test at `-3` a photo folder came out 15% smaller than with other tools, and
-  unpacking it took 2.3 s instead of 0.3 s. Raw files unpack about three times as slowly as without it. Add
+  unpacking it took 2.9 s instead of 0.3 s. Raw files unpack about three times as slowly as without it. Add
   `--no-photos --no-raw` to skip it.
 
-Where rivals won in our development tests (December 2026, Ryzen 7 5700X, one thread unless noted). The first five
-rows are tests of the compression code at `-1` on 30 single files, in memory, on a busy machine: sizes are exact,
-speeds are rough.
+Where rivals won in our development tests (December 2026, Ryzen 7 5700X, one thread for single files,
+all threads for folders). The first five rows are tests of the compression code at `-1` on 30 single files, in memory,
+on a busy machine: sizes are exact, speeds are rough.
 
 | on what | who did better | by how much |
 |---|---|---|
@@ -129,10 +161,12 @@ speeds are rough.
 | JSON text | zstd -5 and -6 | up to 7.6% smaller and 2 to 6 times faster to unpack |
 | one file from a Java runtime | zstd -4 to -6 | about 4% smaller, as fast to pack and unpack |
 | XML, and a book in Polish | zstd -4 to -6 | about 3% smaller |
-| the 11 folders above, against `-1` | zstd -9 | 1.3% smaller; it packs and unpacks more slowly |
-| the 11 folders above, against `-1` | zstd -3 | packs about 2 times faster; 3% larger |
-| folders of translations, Go and Python, against `-3` | 7-Zip -mx=9 | 3.9%, 2.3% and 0.3% smaller; packs 8 to 14 times more slowly |
-| the 11 folders above, unpacking, against `-3` | zstd, any level | about 2.4 times faster, with a tenth of the memory |
+| the 15 folders above, against `-1` | zstd -9 | 0.7% smaller; it packs and unpacks more slowly |
+| the 15 folders above, against `-1` | zstd -3 | packs about 2 times faster; 5% larger |
+| folders of JSON and of translations, against `-1` | zstd -9 (and -3) | 23% smaller (15% and 13%) |
+| folders of Go, Python and a Java runtime, against `-1` | zstd -9 | 11%, 7% and 6% smaller; packs more slowly |
+| folders of translations, Go, Python and Blender, against `-3` | 7-Zip -mx=9 | 3.9%, 2.3%, 0.3% and 0.1% smaller; packs 6 to 15 times more slowly |
+| the 15 folders above, unpacking, against `-3` | zstd, any level | about 3 times faster, with a tenth of the memory |
 | a 12 MB folder of C headers (one run, all threads) | zstd -9 | 2% smaller than our `-1` |
 
 Also:
@@ -158,7 +192,7 @@ Also:
   with "The file exists". The archive is sound and can be unpacked on Linux.
 - On Windows, Windows Search itself can reset the change time of new `.eml` files in indexed folders after they are
   unpacked. The contents are unchanged.
-- Archives are written in format RFOLD8. Archives in the older format RFOLD7 are read too; still older ones are not.
+- Archives are written in format RFOLD9. Those of version 0.1.0 (RFOLD8) and RFOLD7 are read too; older ones are not.
 
 ## Building
 
@@ -186,8 +220,8 @@ settings in `.cargo/config.toml` and the build fails. `tools/roundtrip.sh FOLDER
 5. Much text goes through block sorting (the Burrows-Wheeler transform).
 6. The high levels search longer for repeats and use arithmetic coding; `-4` also predicts bytes from context.
 7. Data already packed with deflate (ZIP, gzip, PNG, PDF) can be opened, packed better and rebuilt exactly.
-8. JPEG pictures and camera raw files are coded apart. PNG pictures that were opened may be coded as pictures, and
-   the XML tables of XLSX workbooks as columns of values.
+8. SQLite databases are taken apart page by page. JPEG pictures and camera raw files are coded apart. PNG
+   pictures that were opened may be coded as pictures, and the XML tables of XLSX workbooks as columns of values.
 9. Data that no method can shrink is stored as it is.
 10. Checksums cover the content, and the number of threads does not change the archive.
 
