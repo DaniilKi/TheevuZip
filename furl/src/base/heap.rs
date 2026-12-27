@@ -11,7 +11,7 @@
 use core::cell::Cell;
 use core::hash::{BuildHasher, Hash};
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, AtomicUsize};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -26,6 +26,21 @@ use super::{Fault, Res, likely};
 const RESERVE: usize = 8 << 20;
 static RESERVED: AtomicPtr<u8> = AtomicPtr::new(null_mut());
 static SHORT: AtomicBool = AtomicBool::new(false);
+static REFUSALS: AtomicUsize = AtomicUsize::new(0);
+
+/// How often the system has refused memory so far. Whoever may give up quietly on that compares before and after:
+/// what comes out would depend on the machine. Never set back.
+pub fn refusals() -> usize {
+    REFUSALS.load(Ordering::SeqCst)
+}
+pub(crate) fn refusal() {
+    // (a test that asks for too much on purpose must not disturb the tests that run beside it)
+    #[cfg(test)]
+    if tests::ON_PURPOSE.get() {
+        return;
+    }
+    REFUSALS.fetch_add(1, Ordering::SeqCst);
+}
 
 thread_local! {
     /// Whether whoever asks can deal with a refusal.
@@ -71,7 +86,12 @@ static HEAP: Heap = Heap;
 fn get(_size: usize, ask: impl Fn() -> *mut u8) -> *mut u8 {
     #[cfg(feature = "testing")]
     if testing::refused(_size) {
-        return if PREPARED.get() { null_mut() } else { use_reserve(&ask) };
+        return if PREPARED.get() {
+            refusal();
+            null_mut()
+        } else {
+            use_reserve(&ask)
+        };
     }
     let p = ask();
     if likely(!p.is_null()) { p } else { insist(&ask) }
@@ -81,10 +101,14 @@ fn get(_size: usize, ask: impl Fn() -> *mut u8) -> *mut u8 {
 fn insist(ask: &dyn Fn() -> *mut u8) -> *mut u8 {
     memory::make_way();
     let p = ask();
+    if p.is_null() && PREPARED.get() {
+        refusal();
+    }
     if !p.is_null() || PREPARED.get() { p } else { use_reserve(ask) }
 }
 #[cold]
 fn use_reserve(ask: &dyn Fn() -> *mut u8) -> *mut u8 {
+    refusal();
     SHORT.store(true, Ordering::Relaxed);
     free_reserve(RESERVED.swap(null_mut(), Ordering::AcqRel));
     ask()
@@ -338,6 +362,11 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// This thread asks for too much on purpose.
+        pub(super) static ON_PURPOSE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
     use super::*;
     use crate::base::memory::NoMemory;
 
@@ -349,11 +378,13 @@ mod tests {
     #[test]
     fn too_much_is_an_ordinary_error() {
         const TOO_MUCH: usize = 1 << 50;
+        ON_PURPOSE.set(true);
         assert!(gives_up(|| list::<u8>(TOO_MUCH)));
         assert!(gives_up(|| list::<u64>(usize::MAX)));
         assert!(gives_up(|| filled(1u8, TOO_MUCH)));
         assert!(gives_up(|| vec![1u8].make_room(TOO_MUCH)));
         assert!(gives_up(|| vec![1u8].stretch(TOO_MUCH, 0)));
+        ON_PURPOSE.set(false);
         assert!(!PREPARED.get());
     }
     #[test]

@@ -1005,7 +1005,7 @@ impl Decoding<'_> {
 }
 
 mod blocks;
-#[cfg(test)]
+#[cfg(all(test, unix))] // guard pages by mmap
 mod blocks_fuzz;
 
 #[cfg(test)]

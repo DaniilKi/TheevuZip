@@ -395,11 +395,47 @@ pub struct Found {
     /// The last file ends in the middle of a stream.
     pub unfinished: Option<Unfinished>,
 }
-/// Looks for what is packed in some files of a group. `room`: for contents and notes together. Streams are taken in the order in which
-/// they come, as far as there is room. `before`: if the first file goes on in the middle of a stream, and the bytes of it from
-/// there up to this part of the file.
+/// A stream that opens into no more than so many times its packed bytes is worth memory beyond what is sure.
+const CHEAP: u64 = 64;
+/// How much of `limit` every stream may take. If there is not room for all, it goes by worth and not by order: what
+/// opening can win is a part of the packed bytes, so the streams that open into least for each of those come first.
+/// Whole ones as far as they fit. Beyond `sure` only such as open into little: the others cost memory and win nothing.
+/// What is then left of `sure` goes to the best of the rest.
+fn share_out(list: &[Stream], limit: u64, sure: u64) -> Vec<u64> {
+    let need = |s: &Stream| s.size() + s.before.len() as u64;
+    if list.iter().map(need).sum::<u64>() <= sure {
+        return heap::gather(list.iter().map(|_| u64::MAX));
+    }
+    let worth: Vec<(u64, u64)> = heap::gather(list.iter().map(|s| (s.packed(), need(s).max(1))));
+    let mut order: Vec<usize> = heap::gather(0..list.len());
+    order.sort_unstable_by(|&a, &b| {
+        // what goes on from the group before comes first
+        let ((p, n), (q, m)) = (worth[a], worth[b]);
+        (!list[b].before.is_empty())
+            .cmp(&!list[a].before.is_empty())
+            .then_with(|| (u128::from(q) * u128::from(n)).cmp(&(u128::from(p) * u128::from(m))))
+            .then(a.cmp(&b))
+    });
+    let mut allow: Vec<u64> = heap::gather(list.iter().map(|_| 0));
+    let mut used = 0;
+    for &i in &order {
+        let (packed, n) = worth[i];
+        let bound = if n / CHEAP <= packed { limit } else { sure };
+        if need(&list[i]) <= bound.saturating_sub(used) {
+            allow[i] = need(&list[i]);
+            used += allow[i];
+        }
+    }
+    if let Some(&i) = order.iter().find(|&&i| allow[i] == 0) {
+        allow[i] = sure.saturating_sub(used);
+    }
+    allow
+}
+/// Looks for what is packed in some files of a group. `room`: for contents and notes together, and `sure`: the part of it
+/// that any stream may take (`share_out`). `before`: if the first file goes on in the middle of a stream, and the bytes of
+/// it from there up to this part of the file.
 pub fn find(
-    raw: RawBytes, files: &[FilePart], before: Option<(Unfinished, Vec<u8>)>, room: u64, hands: &Hands,
+    raw: RawBytes, files: &[FilePart], before: Option<(Unfinished, Vec<u8>)>, room: u64, sure: u64, hands: &Hands,
 ) -> Res<Found> {
     let Hands { pool, priority, check } = *hands;
     let _span = trace::span("(find)");
@@ -502,16 +538,22 @@ pub fn find(
         Ok(())
     })?;
     drop(handfuls);
-    let (mut streams, mut end, mut content): (Vec<Stream>, _, u64) = (Vec::new(), (0, 0), 0);
-    let mut enough = true;
-    for mut s in first.into_iter().chain(found.into_iter().flatten()) {
+    let mut end = (0, 0);
+    let list: Vec<Stream> = heap::gather(first.into_iter().chain(found.into_iter().flatten()).filter(|s| {
         // not what only seems to be one, inside of another
-        if (s.file, s.at) < end {
-            continue;
+        let outside = (s.file, s.at) >= end;
+        if outside {
+            end = (s.file, s.end());
         }
-        end = (s.file, s.end());
-        // notes take a hundredth at most, usually
-        let mut left = (room - room / 50).saturating_sub(content + s.before.len() as u64);
+        outside
+    }));
+    // notes take a hundredth at most, usually
+    let limit = room - room / 50;
+    let allow = share_out(&list, limit, sure.min(room) - sure.min(room) / 50);
+    let (mut streams, mut content): (Vec<Stream>, u64) = (Vec::new(), 0);
+    let mut enough = true;
+    for (mut s, allow) in list.into_iter().zip(allow) {
+        let mut left = allow.min(limit.saturating_sub(content)).wrapping_sub(s.before.len() as u64);
         let fits = s.units.iter().take_while(|u| {
             left = left.wrapping_sub(u.size);
             left <= room
@@ -696,89 +738,118 @@ impl Found {
         // PNGs of which everything has been opened: what the group holds instead of their scanlines, if that is smaller
         let mut pictured: Vec<Option<Buffer<u8>>> = heap::gather(streams.iter().map(|_| None));
         if let Some(effort) = effort.filter(|_| !without("pictures")) {
-            let mut n = 0;
-            let shapes: Vec<Option<pictures::Shape>> = heap::gather(streams.iter().map(|s| {
-                let all = notes[n..n + s.units.len()].iter().all(Option::is_some);
-                n += s.units.len();
-                let shape = (all && s.before.is_empty()).then(|| pictures::shape_at(file(s.file), s.at)).flatten();
-                shape.filter(|x| x.raw() == s.size())
-            }));
-            // The pictures that resemble others of the group find in each other what the picture coder, which takes one at
-            // a time, does not: they are judged as one.
-            let lines: Vec<Option<&[u8]>> = heap::gather(streams.iter().zip(&shapes).map(|(s, x)| {
-                let tried = x.is_some_and(|x| x.tried());
-                tried.then(|| &contents[s.content as usize..(s.content + s.size()) as usize])
-            }));
-            let member = pictures::in_company(&lines, pool)?;
-            let company: Vec<&[u8]> = lines.iter().zip(&member).filter(|x| *x.1).filter_map(|x| *x.0).collect();
-            let close = !company.is_empty() && pictures::close(&company, pool)?;
-            let mut offers: Vec<Option<pictures::Offer>> = heap::gather(streams.iter().map(|_| None));
-            let mut each: Vec<(usize, &mut Option<pictures::Offer>)> = heap::gather(offers.iter_mut().enumerate());
-            pool.each_of(&mut each, priority, |_, (i, offer)| {
-                check()?;
-                let _span = trace::span("pictures");
-                if let Some(shape) = shapes[*i].filter(|_| !(close && member[*i])) {
-                    if let Some(l) = lines[*i] {
-                        **offer = Some(pictures::store(shape, l, effort, pool)?);
+            // no picture step may make packing fail: the scanlines stay as they are then
+            let tried = || {
+                let mut n = 0;
+                let shapes: Vec<Option<pictures::Shape>> = heap::gather(streams.iter().map(|s| {
+                    let all = notes[n..n + s.units.len()].iter().all(Option::is_some);
+                    n += s.units.len();
+                    let shape = (all && s.before.is_empty()).then(|| pictures::shape_at(file(s.file), s.at)).flatten();
+                    shape.filter(|x| x.raw() == s.size())
+                }));
+                // The pictures that resemble others of the group find in each other what the picture coder, which takes one at
+                // a time, does not: they are judged as one.
+                let lines: Vec<Option<&[u8]>> = heap::gather(streams.iter().zip(&shapes).map(|(s, x)| {
+                    let tried = x.is_some_and(|x| x.tried());
+                    tried.then(|| &contents[s.content as usize..(s.content + s.size()) as usize])
+                }));
+                let member = pictures::in_company(&lines, pool)?;
+                let company: Vec<&[u8]> = lines.iter().zip(&member).filter(|x| *x.1).filter_map(|x| *x.0).collect();
+                // Of a large company runs of pictures, spread over all of it, are judged: how much they find in each other
+                // says enough about the rest, and packing all of it once more takes longer than any other part of this.
+                let chosen = pictures::judged(&company);
+                let sample: Vec<&[u8]> = heap::gather(company.iter().zip(&chosen).filter(|x| *x.1).map(|x| *x.0));
+                let close = !company.is_empty() && pictures::close(&sample, pool)?;
+                let mut offers: Vec<Option<pictures::Offer>> = heap::gather(streams.iter().map(|_| None));
+                let mut each: Vec<(usize, &mut Option<pictures::Offer>)> = heap::gather(offers.iter_mut().enumerate());
+                each.sort_by_key(|x| core::cmp::Reverse(lines[x.0].map_or(0, <[u8]>::len)));
+                pool.each_of(&mut each, priority, |_, (i, offer)| {
+                    check()?;
+                    let _span = trace::span("pictures");
+                    if let Some(shape) = shapes[*i].filter(|_| !(close && member[*i])) {
+                        if let Some(l) = lines[*i] {
+                            **offer = Some(pictures::store(shape, l, effort, pool)?);
+                        }
+                    }
+                    Ok(())
+                })?;
+                // the company takes its forms only if they are smaller, in sum, than all of it packed as one
+                let mut keep = !close;
+                if keep && offers.iter().zip(&member).any(|(o, &m)| m && o.as_ref().is_some_and(|o| o.form.is_some())) {
+                    let each: usize = offers
+                        .iter()
+                        .zip(&member)
+                        .filter(|x| *x.1)
+                        .zip(&chosen)
+                        .filter(|x| *x.1)
+                        .filter_map(|x| x.0.0.as_ref())
+                        .map(|o| o.form.as_ref().map_or(o.scanlines, |f| f.1))
+                        .sum();
+                    let one = pictures::together(&sample, effort.2, pool.size())?;
+                    keep = each < one - one / 25;
+                }
+                // One outside the company may still find much of itself there, in stretches too short for the pieces to show: its
+                // form has to beat what it would add to the company.
+                let mut outside: Vec<(&mut pictures::Offer, &[u8])> = Vec::new();
+                for ((offer, &m), l) in offers.iter_mut().zip(&member).zip(&lines) {
+                    if let (Some(o), Some(l), false) = (offer, l, m || company.is_empty()) {
+                        if o.form.is_some() {
+                            outside.add((o, *l));
+                        }
+                    }
+                }
+                if !outside.is_empty() {
+                    // what the company comes to is the same for all of them
+                    let (near, before) = pictures::near(&company, pool)?;
+                    pool.each_of(&mut outside, priority, |_, (o, l)| {
+                        check()?;
+                        if let Some(size) = o.form.as_ref().map(|f| f.1) {
+                            let (added, alone) = pictures::added(&near, before, l, pool)?;
+                            if size as u128 * alone.max(1) as u128 >= o.scanlines as u128 * added as u128 {
+                                o.form = None;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                for ((form, offer), &m) in pictured.iter_mut().zip(offers).zip(&member) {
+                    if keep || !m {
+                        *form = offer.and_then(|o| o.form).map(|f| f.0);
                     }
                 }
                 Ok(())
-            })?;
-            // the company takes its forms only if they are smaller, in sum, than all of it packed as one
-            let mut keep = !close;
-            if keep && offers.iter().zip(&member).any(|(o, &m)| m && o.as_ref().is_some_and(|o| o.form.is_some())) {
-                let each: usize = offers
-                    .iter()
-                    .zip(&member)
-                    .filter(|x| *x.1)
-                    .filter_map(|x| x.0.as_ref())
-                    .map(|o| o.form.as_ref().map_or(o.scanlines, |f| f.1))
-                    .sum();
-                let one = pictures::together(&company, effort.2, pool.size())?;
-                keep = each < one - one / 25;
-            }
-            // One outside the company may still find much of itself there, in stretches too short for the pieces to show: its
-            // form has to beat what it would add to the company.
-            for ((offer, &m), l) in offers.iter_mut().zip(&member).zip(&lines) {
-                let (Some(o), Some(l)) = (offer, l) else { continue };
-                if m || company.is_empty() {
-                    continue;
-                }
-                if let Some(size) = o.form.as_ref().map(|f| f.1) {
-                    check()?;
-                    let (added, alone) = pictures::added(&company, l, pool)?;
-                    if size as u128 * alone.max(1) as u128 >= o.scanlines as u128 * added as u128 {
-                        o.form = None;
-                    }
-                }
-            }
-            for ((form, offer), &m) in pictured.iter_mut().zip(offers).zip(&member) {
-                if keep || !m {
-                    *form = offer.and_then(|o| o.form).map(|f| f.0);
-                }
-            }
+            };
+            super::driver::optional(tried, ())?;
         }
         // streams of which everything has been opened: what the group holds instead of their content, if that is smaller
         let mut other: Vec<Option<lines::Form>> = heap::gather(streams.iter().map(|_| None));
         if forms && !without("lines") {
-            let mut n = 0;
-            let whole: Vec<bool> = heap::gather(streams.iter().map(|s| {
-                let all = notes[n..n + s.units.len()].iter().all(Option::is_some);
-                n += s.units.len();
-                all && s.before.is_empty()
-            }));
-            let mut each: Vec<(usize, &mut Option<lines::Form>)> =
-                heap::gather(other.iter_mut().enumerate().filter(|(i, _)| pictured[*i].is_none()));
-            pool.each_of(&mut each, priority, |_, (i, form)| {
-                check()?;
-                let _span = trace::span("lines");
-                if whole[*i] {
-                    let s = &streams[*i];
-                    let content = &contents[s.content as usize..(s.content + s.size()) as usize];
-                    **form = lines::turn(content, |sample| lone::estimate(sample).ok());
-                }
-                Ok(())
-            })?;
+            let turned = || {
+                let mut n = 0;
+                let whole: Vec<bool> = heap::gather(streams.iter().map(|s| {
+                    let all = notes[n..n + s.units.len()].iter().all(Option::is_some);
+                    n += s.units.len();
+                    all && s.before.is_empty()
+                }));
+                let mut each: Vec<(usize, &mut Option<lines::Form>)> =
+                    heap::gather(other.iter_mut().enumerate().filter(|(i, _)| pictured[*i].is_none()));
+                each.sort_by_key(|x| core::cmp::Reverse(streams[x.0].size()));
+                pool.each_of(&mut each, priority, |_, (i, form)| {
+                    check()?;
+                    let _span = trace::span("lines");
+                    if whole[*i] {
+                        let s = &streams[*i];
+                        let content = &contents[s.content as usize..(s.content + s.size()) as usize];
+                        **form = lines::turn(content, |sample| lone::estimate(sample).ok());
+                    }
+                    Ok(())
+                })?;
+                Ok(true)
+            };
+            // none of them if one fails, so that what comes out does not depend on which others were done
+            if !super::driver::optional(turned, false)? {
+                other.iter_mut().for_each(|x| *x = None);
+            }
         }
         // Only for files that it changes much. Where the forms are a small part, their other place among the packed
         // bytes can cost more than they save.

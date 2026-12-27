@@ -9,6 +9,8 @@
 pub enum Mode {
     Numbers = 1,
     Quotes = 2,
+    /// Not of lines: SQLite pages taken apart (`crate::sqlite`). `forward` and `inverse` here refuse it.
+    Pages = 4,
 }
 
 const HOLE: u8 = 1;
@@ -46,7 +48,7 @@ pub fn forward(data: &[u8], mode: Mode) -> Option<Vec<u8>> {
 /// `forward`, and where each column begins.
 pub fn forward_with_borders(data: &[u8], mode: Mode) -> Option<(Vec<u8>, Vec<usize>)> {
     use std::collections::HashMap;
-    if mode == Mode::Numbers && data.contains(&HOLE) {
+    if mode == Mode::Pages || (mode == Mode::Numbers && data.contains(&HOLE)) {
         return None;
     }
     let lines = data.iter().filter(|&&c| c == b'\n').count() + 1;
@@ -79,6 +81,7 @@ pub fn forward_with_borders(data: &[u8], mode: Mode) -> Option<(Vec<u8>, Vec<usi
                 }
                 put(&mut ids, n);
             }
+            Mode::Pages => return None,
             Mode::Numbers => {
                 shape.clear();
                 values.clear();
@@ -258,6 +261,9 @@ fn room<T>(n: usize) -> Option<Vec<T>> {
 /// `most`: the largest size the result may have. None for data that `forward` cannot have made, and where there is no
 /// memory. Its lists are bounded by `most` before they are made: less than 72 `most` bytes and 64 KiB in all.
 pub fn inverse(data: &[u8], mode: Mode, most: usize) -> Option<Vec<u8>> {
+    if mode == Mode::Pages {
+        return None;
+    }
     let mut rest = data;
     let lines = count(&mut rest)?;
     // a line of the result takes its end at least, the last one none
@@ -301,6 +307,7 @@ pub fn inverse(data: &[u8], mode: Mode, most: usize) -> Option<Vec<u8>> {
     for &id in &ids {
         let id = id as usize;
         match mode {
+            Mode::Pages => return None,
             Mode::Numbers => {
                 let columns = sizes.get_mut(id)?;
                 budget = budget.checked_sub(columns.len())?;
@@ -351,6 +358,7 @@ pub fn inverse(data: &[u8], mode: Mode, most: usize) -> Option<Vec<u8>> {
             add(&mut out, b"\n", b"\n", most)?;
         }
         match mode {
+            Mode::Pages => return None,
             Mode::Numbers => {
                 let mut values = columns.get_mut(id)?.iter_mut();
                 for &(plain, hole) in parts.get(id)? {

@@ -34,6 +34,7 @@ use crate::base::heap::{self, Roomy};
 use super::opened::{self, Hands, Opened};
 use super::repeats::{RepeatFinder, Window};
 use crate::shape;
+use crate::sqlite;
 use crate::without::without;
 use crate::base::bytes::{ByteReader, ByteWriter};
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
@@ -103,7 +104,9 @@ fn check_restorable(size: u64) -> Res {
 /// `pack` without its limit on the whole, which `unpack_filtered` does not have.
 fn pack_cut(data: &[u8], name: &str, level: Level, pool: &Pool) -> Res<Packed> {
     if opens_files(level) && !without("cuts") {
-        pack_stretches(data, &cut::stretches(data, pool.size()), name, level, pool, false)
+        let parts = optional(|| Ok(Some(cut::stretches(data, pool.size()))), None)?;
+        let parts = parts.unwrap_or_else(|| core::iter::once(0..data.len()).collect());
+        pack_stretches(data, &parts, name, level, pool, false)
     } else {
         pack_stretches(data, core::slice::from_ref(&(0..data.len())), name, level, pool, false)
     }
@@ -115,30 +118,149 @@ pub fn pack_files(data: &[u8], starts: &[usize], name: &str, level: Level, pool:
     if without("cuts") {
         return pack_stretches(data, core::slice::from_ref(&(0..data.len())), name, level, pool, false);
     }
-    pack_stretches(data, &cut::from_starts(data, starts, pool.size()), name, level, pool, false)
+    let parts = optional(|| Ok(Some(cut::from_starts(data, starts, pool.size()))), None)?;
+    let parts = parts.unwrap_or_else(|| core::iter::once(0..data.len()).collect());
+    pack_stretches(data, &parts, name, level, pool, false)
 }
 
 /// A file with the line filter in front, where it pays. The mode says which: it has to be kept with the result.
 /// The result always has groups: the short form of `lone` exists only sealed (`shorter_lone`, `pack_sealed`).
 pub fn pack_filtered(data: &[u8], name: &str, level: Level, pool: &Pool) -> Res<(Packed, Option<shape::Mode>)> {
+    pack_filtered_files(data, &[(0, data.len())], None, name, level, pool)
+}
+
+/// `pack_filtered` where the caller knows which stretches of `data` are whole files (in order, apart): each of them
+/// that is a database can be taken apart. `later`: `data` begins with a later part of a database of this shape.
+pub fn pack_filtered_files(
+    data: &[u8], files: &[(usize, usize)], later: Option<sqlite::Geo>, name: &str, level: Level, pool: &Pool,
+) -> Res<(Packed, Option<shape::Mode>)> {
+    if let Some(turned) = turn_pages(data, files, later, name, level, pool)? {
+        match pack_pages_turned(turned, name, level, pool)? {
+            Ok(packed) => return Ok((packed, Some(shape::Mode::Pages))),
+            Err(_) => return Ok((pack_cut(data, name, level, pool)?, None)),
+        }
+    }
+    pack_filtered_lines(data, name, level, pool)
+}
+
+/// `pack_filtered` without databases taken apart: the filters for lines only.
+pub fn pack_filtered_lines(data: &[u8], name: &str, level: Level, pool: &Pool) -> Res<(Packed, Option<shape::Mode>)> {
     if matches!(level, Level::Store) || data.is_empty() {
         return Ok((pack_cut(data, name, level, pool)?, None));
     }
-    // the thorough levels ask the standard one: what the fastest makes of a filter misled them on small tables
-    let trial = if matches!(level, Level::Fast) { Level::Fast } else { Level::Balanced };
-    let (mut mode, table) =
-        shape::choose_in_front(data, |s| pack(s, name, trial, pool).map_or(usize::MAX, |p| p.size()));
-    let mut columns = false;
-    if let Some(table) = table {
-        (mode, columns) = table_form(&sample_lines(data), data.len(), table, name, level, pool)?;
+    let filtered = || {
+        // the thorough levels ask the standard one: what the fastest makes of a filter misled them on small tables
+        let trial = if matches!(level, Level::Fast) { Level::Fast } else { Level::Balanced };
+        let (mut mode, table) =
+            shape::choose_in_front(data, |s| pack(s, name, trial, pool).map_or(usize::MAX, |p| p.size()));
+        let mut columns = false;
+        if let Some(table) = table {
+            (mode, columns) = table_form(&sample_lines(data), data.len(), table, name, level, pool)?;
+        }
+        pack_turned(data, mode, columns, data.len(), name, level, pool).map(Some)
+    };
+    match optional(filtered, None)? {
+        Some(made) => Ok(made),
+        None => Ok((pack_cut(data, name, level, pool)?, None)),
     }
-    pack_turned(data, mode, columns, data.len(), name, level, pool)
+}
+
+/// Data with its databases taken apart, ready for `pack_pages_turned`. The caller may let go of the data in between.
+pub struct Turned {
+    bytes: Vec<u8>,
+    /// Of the data, as it was.
+    size: usize,
+    sum: u64,
+    /// One database and nothing else.
+    lone: bool,
+}
+
+/// The databases among `files` taken apart, where a trial at the standard level says that it pays. None at -1 and
+/// without databases. Where all of `data` is small it is tried as a whole, and has to gain 1 %. Else the databases
+/// alone, in samples (then 5 %) or whole (3 %), and what they share with the other bytes is held against them. The way back
+/// has been checked.
+pub fn turn_pages(
+    data: &[u8], files: &[(usize, usize)], later: Option<sqlite::Geo>, name: &str, level: Level, pool: &Pool,
+) -> Res<Option<Turned>> {
+    optional(|| taken_apart(data, files, later, name, level, pool), None)
+}
+
+/// Runs what packing can do without. Its failure, whatever it is, a panic too, gives `without` instead: no filter and
+/// no second coder may make packing fail. The caller's own word to stop and a failed disk are passed on, and so is any
+/// lack of memory: what is packed must not depend on the machine.
+pub(super) fn optional<T>(work: impl FnOnce() -> Res<T>, without: T) -> Res<T> {
+    let before = heap::refusals();
+    let made = attempt(work);
+    // (a step may have given up quietly where the heap refused it)
+    if heap::refusals() != before {
+        return Err(Fault::NoMemory);
+    }
+    match made {
+        Err(e @ (Fault::Cancelled | Fault::DiskFailed | Fault::NoMemory)) => Err(e),
+        made => Ok(made.unwrap_or(without)),
+    }
+}
+
+fn taken_apart(
+    data: &[u8], files: &[(usize, usize)], later: Option<sqlite::Geo>, name: &str, level: Level, pool: &Pool,
+) -> Res<Option<Turned>> {
+    // (not at -1: rebuilding pages takes longer than restoring the file as it is)
+    if !opens_files(level) || without("pages") {
+        return Ok(None);
+    }
+    let taken = &sqlite::taken(data, files, later)[..];
+    if taken.is_empty() {
+        return Ok(None);
+    }
+    // one database that is all there is shares nothing
+    let lone = taken.len() == 1 && taken[0].from == 0 && taken[0].to == data.len();
+    let size = |d: &[u8]| pack(d, name, Level::Balanced, pool).map(|p| p.size() as u128);
+    let trees = sqlite::all_trees(data, taken, pool)?;
+    let pays = if data.len() <= sqlite::WHOLE_TRIAL {
+        size(&sqlite::forward(data, taken, &trees, pool)?)? * 100 < size(data)? * 99
+    } else {
+        let (plain, apart, sampled) = sqlite::trial(data, taken, &trees, pool)?;
+        let (found, of) = if lone { (0, 1) } else { sqlite::shared(data, taken) };
+        let (found, of) = (found as u128, of.max(1) as u128);
+        // a large database that would gain under 5 % is left as it is: the way back takes longer
+        let most = if sampled { 95 } else { 97 };
+        size(&apart)? * 100 * of < size(&plain)? * (most * of).saturating_sub(100 * found)
+    };
+    if !pays {
+        return Ok(None);
+    }
+    let bytes = sqlite::forward(data, taken, &trees, pool)?;
+    if bytes.len() as u64 > most_turned(data.len()) || sqlite::inverse(&bytes, data.len(), pool)? != data {
+        return Ok(None);
+    }
+    Ok(Some(Turned { size: data.len(), sum: content_sum(data, pool)?, bytes, lone }))
+}
+
+/// Turned data is cut into groups of at most this size.
+const PAGES_GROUP: usize = 40 << 20;
+
+/// Packs what `turn_pages` made; the mode of the result is `Pages`. Where that could not be restored within the limits,
+/// the data comes back as it was.
+pub fn pack_pages_turned(turned: Turned, name: &str, level: Level, pool: &Pool) -> Res<Result<Packed, Vec<u8>>> {
+    let Turned { bytes, size, sum, lone } = turned;
+    // in groups side by side: one group leaves threads idle, when packing and when restoring (the number goes by size only).
+    // Not where there are other bytes: these may repeat each other across any cut.
+    let n = if lone { bytes.len().div_ceil(PAGES_GROUP) } else { 1 };
+    let parts: Vec<_> = (0..n).map(|i| bytes.len() * i / n..bytes.len() * (i + 1) / n).collect();
+    let made = optional(|| pack_stretches(&bytes, &parts, name, level, pool, false).map(Some), None)?;
+    let Some(mut packed) = made.filter(|p| restorable(p, most_turned(size), size as u64, true)) else {
+        return Ok(Err(sqlite::inverse(&bytes, size, pool)?));
+    };
+    packed.filtered = true;
+    let table = table_sum(&table_bytes(&packed.groups), true);
+    packed.sums = Sums { content: sum, table };
+    Ok(Ok(packed))
 }
 
 /// A small text file is also given to brotli's coder (`lone`). The finished sealed stream of that, if it is smaller
 /// than `packed_size` (`Packed::size` of what our own coder made of the same data).
 pub fn shorter_lone(data: &[u8], level: Level, packed_size: usize, pool: &Pool) -> Res<Option<Vec<u8>>> {
-    attempt(|| {
+    let other = || {
         if matches!(level, Level::Store) || !lone::fits(data) {
             return Ok(None);
         }
@@ -148,7 +270,8 @@ pub fn shorter_lone(data: &[u8], level: Level, packed_size: usize, pool: &Pool) 
             return Ok(None);
         }
         lone::seal(&stream, data.len(), content_sum(data, pool)?).map(Some)
-    })
+    };
+    optional(other, None)
 }
 
 /// `pack_filtered` and `seal` in one, with the short form where that is smaller. For `open`.
@@ -212,17 +335,22 @@ fn pack_turned(
     let Some((mode, (turned, borders))) = turned.filter(|(_, t)| t.0.len() as u64 <= most_turned(data.len())) else {
         return Ok((pack_cut(data, name, level, pool)?, None));
     };
-    let packed = if columns {
-        // (the filter changes the length of the file as it does that of the sample)
-        let whole = (turned.len() as u128 * of as u128 / data.len().max(1) as u128) as usize;
-        let parts = shape::column_stretches(&borders, turned.len(), whole);
-        pack_stretches(&turned, &parts, name, level, pool, true)?
-    } else {
-        pack_cut(&turned, name, level, pool)?
-    };
-    if !restorable(&packed, most_turned(data.len()), data.len() as u64, true) {
+    let made = optional(
+        || {
+            Ok(Some(if columns {
+                // (the filter changes the length of the file as it does that of the sample)
+                let whole = (turned.len() as u128 * of as u128 / data.len().max(1) as u128) as usize;
+                let parts = shape::column_stretches(&borders, turned.len(), whole);
+                pack_stretches(&turned, &parts, name, level, pool, true)?
+            } else {
+                pack_cut(&turned, name, level, pool)?
+            }))
+        },
+        None,
+    )?;
+    let Some(packed) = made.filter(|p| restorable(p, most_turned(data.len()), data.len() as u64, true)) else {
         return Ok((pack_cut(data, name, level, pool)?, None));
-    }
+    };
     // the sum is that of the file, not of what the groups hold
     let mut packed = packed;
     packed.filtered = true;
@@ -477,7 +605,10 @@ pub fn unpack_filtered(packed: &Packed, mode: Option<shape::Mode>, size: usize, 
         let (back, sum) = restore(packed, pool, most, size as u64, mode.is_none())?;
         let (out, sum) = match mode {
             Some(mode) => {
-                let out = shape::inverse(&back, mode, size).ok_or(Fault::Damaged)?;
+                let out = match mode {
+                    shape::Mode::Pages => sqlite::inverse(&back, size, pool)?,
+                    _ => shape::inverse(&back, mode, size).ok_or(Fault::Damaged)?,
+                };
                 drop(back);
                 let sum = content_sum(&out, pool)?;
                 (out, sum)
@@ -640,14 +771,22 @@ fn pack_group_at(
     let mut words: Vec<WordCounter> = Vec::new();
     let mut draft: Option<Opened> = None;
     if name != CLOSED && ((alone && worth_opening) || (thorough && !store && !alone)) {
-        let room = most(thorough).saturating_sub(size as u64).min(share);
+        let sure = most(thorough).saturating_sub(size as u64).min(share);
+        let room = most(false).saturating_sub(size as u64).min(share);
         let bytes = RawBytes::new(raw.ptr(), size);
-        let found = opened::find(bytes, &files, None, room, &hands)?;
-        if !(alone && found.is_empty()) {
-            let mut o = Opened::default();
-            o.add(found.open(bytes, &files, level, &hands, effort, forms)?);
-            draft = Some(o);
-        }
+        // without the streams opened if opening them fails
+        draft = optional(
+            || {
+                let found = opened::find(bytes, &files, None, room, sure, &hands)?;
+                if alone && found.is_empty() {
+                    return Ok(None);
+                }
+                let mut o = Opened::default();
+                o.add(found.open(bytes, &files, level, &hands, effort, forms)?);
+                Ok(Some(o))
+            },
+            None,
+        )?;
     }
     let mut survey = None;
     let mut repeats = None;
@@ -688,12 +827,15 @@ fn pack_group_at(
             if opens_files(level) && name != CLOSED {
                 let room = most(false).saturating_sub(size as u64).min(share);
                 let bytes = RawBytes::new(raw.ptr(), size);
-                let found = opened::find(bytes, &files, None, room, &hands)?;
-                let mut o = Opened::default();
-                o.add(found.open(bytes, &files, level, &hands, effort, forms)?);
-                if !o.is_empty() {
-                    draft = Some(o);
-                }
+                draft = optional(
+                    || {
+                        let found = opened::find(bytes, &files, None, room, room, &hands)?;
+                        let mut o = Opened::default();
+                        o.add(found.open(bytes, &files, level, &hands, effort, forms)?);
+                        Ok((!o.is_empty()).then_some(o))
+                    },
+                    None,
+                )?;
             }
         }
     }
@@ -853,6 +995,7 @@ fn read_sealed(bytes: &[u8], limit: u64) -> Res<Sealed<'_>> {
         0 => None,
         1 => Some(shape::Mode::Numbers),
         2 => Some(shape::Mode::Quotes),
+        4 => Some(shape::Mode::Pages),
         _ => return Err(Fault::Damaged),
     };
     let number = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"));

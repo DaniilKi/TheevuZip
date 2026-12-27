@@ -8,6 +8,7 @@ pub mod codec;
 pub mod codecs;
 pub mod cut;
 pub mod shape;
+pub mod sqlite;
 mod without;
 
 pub use api::*;

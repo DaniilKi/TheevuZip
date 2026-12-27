@@ -41,7 +41,8 @@ static SHORT: AtomicBool = AtomicBool::new(false);
 
 /// Keeps what the library's heap knows. To be called before every `Pool::new`, which clears it there.
 pub fn ran_short() -> bool {
-    if heap::short() {
+    // (refusals: `short` is forgotten by every new pool, and says nothing of a refusal that was dealt with)
+    if heap::short() || heap::refusals() != 0 {
         SHORT.store(true, Ordering::Relaxed);
     }
     SHORT.load(Ordering::Relaxed)

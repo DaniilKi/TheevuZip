@@ -357,7 +357,9 @@ mod tests {
         let pool = Pool::new(4).unwrap();
         let r = pool.each(50, Priority::Normal, |i| if i == 20 { Err(Fault::Damaged) } else { Ok(()) });
         assert!(matches!(r, Err(Fault::Damaged)));
-        let r = pool.each(50, Priority::Normal, |i| if i == 20 { memory::no_memory() } else { Ok(()) });
+        // (not `no_memory()`: that counts as a refusal, which the tests that run beside this one would notice)
+        let without = || std::panic::resume_unwind(Box::new(NoMemory));
+        let r = pool.each(50, Priority::Normal, |i| if i == 20 { without() } else { Ok(()) });
         assert!(matches!(r, Err(Fault::NoMemory)));
         // the reason for all the others
         let r = pool.each(50, Priority::Normal, |i| if i == 49 { Err(Errc::Io.into()) } else { Err(Fault::Damaged) });

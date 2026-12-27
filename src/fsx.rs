@@ -177,3 +177,93 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
+
+/// Where memory is refused and nobody is prepared for it, the program is ended on the spot: nothing is unwound and no
+/// temporary file removed. While `temp` is given, such an end removes it, says why and leaves with an error.
+#[cfg(unix)]
+pub fn on_abort_remove(temp: Option<&std::path::Path>) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    static TEMP: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    const WORD: &[u8] = b"error: memory ran out (or the program failed badly); no archive was written. Pack again with more \
+                          memory free or fewer --threads\n";
+    unsafe extern "C" {
+        fn signal(number: i32, handler: usize) -> usize;
+        fn unlink(path: *const u8) -> i32;
+        fn write(file: i32, data: *const u8, size: usize) -> isize;
+        fn _exit(code: i32) -> !;
+    }
+    // (nothing here may ask for memory)
+    extern "C" fn end(_: i32) {
+        let path = TEMP.load(Ordering::SeqCst);
+        unsafe {
+            if !path.is_null() {
+                unlink(path);
+            }
+            write(2, WORD.as_ptr(), WORD.len());
+            _exit(1)
+        }
+    }
+    // the name is left allocated: the handler may be reading it at any time
+    let name = temp.and_then(|t| std::ffi::CString::new(t.as_os_str().as_bytes()).ok());
+    TEMP.store(name.map_or(std::ptr::null_mut(), |n| n.into_raw().cast()), Ordering::SeqCst);
+    const SIGILL: i32 = 4;
+    const SIGABRT: i32 = 6;
+    for number in [SIGILL, SIGABRT] {
+        // 0 is what the system does by itself
+        let handler = if temp.is_some() { end as extern "C" fn(i32) as usize } else { 0 };
+        unsafe { signal(number, handler) };
+    }
+}
+#[cfg(not(unix))]
+pub fn on_abort_remove(_temp: Option<&std::path::Path>) {}
+
+/// Windows ends such a program without running any code of ours, so the system is asked to delete the temporary file
+/// when its last handle is closed, which it does however the program ends. Keep this until the file is to stay, then
+/// drop it. Where the system will not do it, or on another system, this does nothing.
+#[cfg(windows)]
+pub struct Doomed(Option<File>);
+#[cfg(windows)]
+fn delete_on_close(f: &File, delete: bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(file: *mut core::ffi::c_void, class: i32, data: *const u8, size: u32) -> i32;
+    }
+    let flag = u8::from(delete);
+    // SAFETY: the handle is open for as long as `f`; class 4 (disposition) takes one byte
+    unsafe { SetFileInformationByHandle(f.as_raw_handle().cast(), 4, &flag, 1) != 0 }
+}
+#[cfg(windows)]
+impl Doomed {
+    /// `f` must have been opened with the right to delete (`may_delete`).
+    pub fn new(f: &File) -> Self {
+        Self(f.try_clone().ok().filter(|f| delete_on_close(f, true)))
+    }
+}
+#[cfg(windows)]
+impl Drop for Doomed {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            delete_on_close(f, false);
+        }
+    }
+}
+/// The rights a temporary file is opened with, so that `Doomed` can be used on it.
+#[cfg(windows)]
+pub fn may_delete(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    o.access_mode(0x4000_0000 | 0x0001_0000) // GENERIC_WRITE | DELETE
+}
+#[cfg(not(windows))]
+pub struct Doomed;
+#[cfg(not(windows))]
+impl Doomed {
+    pub fn new(_: &File) -> Self {
+        Self
+    }
+}
+#[cfg(not(windows))]
+pub fn may_delete(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    o
+}

@@ -3,7 +3,7 @@
 //!
 //! JPEG pictures are kept apart and coded by themselves (see pics.rs).
 //! Stretches that no coder can shrink are kept as they are (see stored.rs).
-//! Archive: "RFOLD8\r\n" level | data chunks | catalogue chunk | catalogue offset, total length, hash, "RFEND\r\n\0".
+//! Archive: "RFOLD9\r\n" level | data chunks | catalogue chunk | catalogue offset, total length, hash, "RFEND\r\n\0".
 //! All file contents, ordered by (extension, path), form one stream that is cut into chunks of at most CHUNK bytes;
 //! each chunk is what the library's driver makes of it: one or more groups. The order and the cuts depend on names and sizes only.
 //! A chunk can refer to stretches of the stream that earlier chunks hold (see share.rs); then only the rest of it is
@@ -35,11 +35,14 @@ use furl_linux::base::bytes::ByteWriter;
 use furl_linux::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
 use furl_linux::base::pool::Pool;
 use furl_linux::shape;
+use furl_linux::sqlite;
 
 type R<T> = Result<T, String>;
 
-const MAGIC: &[u8; 8] = b"RFOLD8\r\n";
-/// The released version before: read, never written. Version 8 may hold pictures coded in ways that it does not know.
+const MAGIC: &[u8; 8] = b"RFOLD9\r\n";
+/// The released versions before, 0.1.0 (8) and the one before it (7): read, never written. A later version may hold
+/// what they do not know.
+const MAGIC_8: &[u8; 8] = b"RFOLD8\r\n";
 const MAGIC_7: &[u8; 8] = b"RFOLD7\r\n";
 
 /// The level as the archive records it, in the byte behind `MAGIC` (the top bit says that small files were not set
@@ -91,6 +94,9 @@ const MOST_PICS: usize = CHUNK + (16 << 20);
 const MOST_REFS: usize = 32 << 20;
 /// Content of chunks being packed or unpacked at once, together (one larger chunk alone is let through).
 const IN_FLIGHT: usize = 256 << 20;
+/// Chunks being unpacked at once, by what their decoding holds: their content and what was opened out of packed streams
+/// in them (documents can open to many times their size). One larger chunk alone is let through.
+const HELD_IN_FLIGHT: usize = 512 << 20;
 /// Packing holds no more chunks at once than their estimated need allows: see `need`.
 const PACK_BUDGET: usize = 2400 << 20;
 /// A chunk needing more than PACK_BUDGET is packed with no other in work, on all threads up to this.
@@ -268,26 +274,48 @@ fn extension(name: &[u8]) -> Vec<u8> {
 
 // ---- chunks
 
+/// Runs a step that packing can do without. None where it panicked: the caller then keeps the data as it is, so the step
+/// must not have changed anything that is used afterwards. Not where memory ran short: the bytes would depend on the
+/// machine then. `step` names it, for the tests, which make each one fail.
+fn optional<T>(step: &str, work: impl FnOnce() -> T) -> R<Option<T>> {
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::forced(step);
+        let _ = step;
+        work()
+    }))
+    .ok();
+    if done.is_none() && raws::ran_short() {
+        return Err(raws::NO_MEMORY.into());
+    }
+    Ok(done)
+}
+
 /// Packs what is left of a chunk, with the library's line filter in front where its own rule says so (the only place that
 /// decides it). The filter is kept only if it gives the same bytes back.
 fn packed(data: &[u8], name: &str, level: Level, pool: &Pool) -> furl_linux::base::Res<(Packed, Option<shape::Mode>)> {
     if level == Level::Store || data.len() > SHAPE_MOST || !SHAPE.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok((driver::pack(data, name, level, pool)?, None));
     }
-    let (packed, mode) = driver::pack_filtered(data, name, level, pool)?;
-    let Some(m) = mode else { return Ok((packed, None)) };
-    let back = shape::forward(data, m).and_then(|t| shape::inverse(&t, m, data.len()));
-    let coded: u64 = packed.groups.iter().map(|g| g.raw_size).sum();
-    if coded > MOST_CODED as u64 || back.as_deref() != Some(data) {
-        return Ok((driver::pack(data, name, level, pool)?, None));
+    let filtered = || -> furl_linux::base::Res<Option<_>> {
+        let (packed, mode) = driver::pack_filtered_lines(data, name, level, pool)?;
+        let Some(m) = mode else { return Ok(Some((packed, None))) };
+        let back = shape::forward(data, m).and_then(|t| shape::inverse(&t, m, data.len()));
+        let coded: u64 = packed.groups.iter().map(|g| g.raw_size).sum();
+        Ok((coded <= MOST_CODED as u64 && back.as_deref() == Some(data)).then_some((packed, mode)))
+    };
+    match optional("shape", filtered) {
+        Ok(Some(Ok(Some(made)))) => Ok(made),
+        Ok(Some(Err(fault))) => Err(fault),
+        Ok(_) => Ok((driver::pack(data, name, level, pool)?, None)),
+        Err(_) => Err(furl_linux::base::Fault::NoMemory),
     }
-    Ok((packed, mode))
 }
 
 /// `data` is the whole content of the chunk; `refs` say which stretches of it earlier chunks have.
 #[cfg(test)]
 fn write_chunk(out: &mut Out, data: &[u8], refs: &[Ref], name: &str, level: Level, pool: &Pool) -> R<()> {
-    for part in encode_chunk(data, refs, &[], &[], &[], name, level, pool)? {
+    for part in encode_chunk(data.to_vec(), refs, &[], None, &[], &[], name, level, pool)? {
         out.put(&part)?;
     }
     Ok(())
@@ -295,9 +323,10 @@ fn write_chunk(out: &mut Out, data: &[u8], refs: &[Ref], name: &str, level: Leve
 
 /// The chunk as it lies in the archive, in parts. It depends on the arguments only, not on the pool.
 fn encode_chunk(
-    data: &[u8],
+    data: Vec<u8>,
     refs: &[Ref],
-    files: &[(usize, usize)],
+    all_files: &[(usize, usize)],
+    later: Option<sqlite::Geo>,
     keep: &[(u64, u64)],
     programs: &[(usize, usize)],
     name: &str,
@@ -305,31 +334,60 @@ fn encode_chunk(
     pool: &Pool,
 ) -> R<[Vec<u8>; 5]> {
     let fault = |e: furl_linux::base::Fault| format!("packing: {e:?}");
-    let (full_len, check) = (data.len(), hash_bytes(data));
-    let rest;
-    let pictures = if level == Level::Store { Vec::new() } else { pics::find(data, files, refs, PHOTOS.load(std::sync::atomic::Ordering::Relaxed), pool)? };
-    let pictures = pics::add_raw(pictures, data, keep, refs);
+    let (full_len, check) = (data.len(), hash_bytes(&data));
+    // (the list of files matters to the pictures only where one of these is on)
+    let any = PHOTOS.load(std::sync::atomic::Ordering::Relaxed) || raws::ON.load(std::sync::atomic::Ordering::Relaxed);
+    let files: &[_] = if any { all_files } else { &[] };
+    let pictures = if level == Level::Store {
+        Vec::new()
+    } else {
+        // no picture step may make packing fail: without the pictures taken out then, unless memory ran short, which has
+        // its own way
+        let found = optional("pictures", || {
+            match pics::find(&data, files, refs, PHOTOS.load(std::sync::atomic::Ordering::Relaxed), pool) {
+                Err(_) if !raws::ran_short() => Ok(Vec::new()),
+                found => found,
+            }
+        })?;
+        found.transpose()?.unwrap_or_default()
+    };
+    // (a failure here loses the pictures: what they held stays in the chunk)
+    let pictures = optional("add_raw", || pics::add_raw(pictures, &data, keep, refs))?.unwrap_or_default();
     let spans = merged(refs, &pictures, full_len as u64).ok_or("internal: stretches overlap")?;
     let whole = data;
-    let data = if spans.is_empty() {
-        data
-    } else {
-        let cuts: Vec<(u64, u64)> = spans.iter().map(|s| (s.0, s.1)).collect();
-        rest = share::residual(data, &cuts);
-        &rest[..]
+    let cut_out = || {
+        (!spans.is_empty()).then(|| {
+            let cuts: Vec<(u64, u64)> = spans.iter().map(|s| (s.0, s.1)).collect();
+            share::residual(&whole, &cuts)
+        })
     };
     // branch targets of the ARM64 programs that are whole here
-    let arm = level != Level::Store
-        && ARM.load(std::sync::atomic::Ordering::Relaxed)
-        && programs.iter().any(|&(a, b)| xform::code_of(&whole[a..b]).iter().map(|r| r.1 - r.0).sum::<usize>() >= xform::LEAST_CODE);
-    let mut own;
-    let (mut data, mut ranges) = (data, Vec::new());
-    if arm {
-        own = data.to_vec();
-        let gone: Vec<(u64, u64)> = spans.iter().map(|s| (s.0, s.1)).collect();
-        ranges = xform::filter(whole, programs, &gone, &mut own);
-        data = &own[..];
-    }
+    let filtered = || {
+        let code = |&(a, b): &(usize, usize)| xform::code_of(&whole[a..b]).iter().map(|r| r.1 - r.0).sum::<usize>();
+        programs.iter().any(|p| code(p) >= xform::LEAST_CODE).then(|| {
+            let mut own = cut_out().unwrap_or_else(|| whole.clone());
+            let gone: Vec<(u64, u64)> = spans.iter().map(|s| (s.0, s.1)).collect();
+            (xform::filter(&whole, programs, &gone, &mut own), own)
+        })
+    };
+    let arm = level != Level::Store && ARM.load(std::sync::atomic::Ordering::Relaxed);
+    let mut ranges = Vec::new();
+    let rest = match if arm { optional("arm", filtered)?.flatten() } else { None } {
+        Some((found, own)) => {
+            ranges = found;
+            Some(own)
+        }
+        None => cut_out(),
+    };
+    // what is left of the chunk, which may be let go of while it is packed
+    let mut data = match rest {
+        Some(rest) => {
+            drop(whole);
+            rest
+        }
+        None => whole,
+    };
+    let length = data.len();
     let few;
     let pool = if need(data.len()) > ALONE && pool.size() > FEW_THREADS as usize {
         raws::ran_short(); // a new pool forgets it
@@ -343,10 +401,42 @@ fn encode_chunk(
     let (mut mode, mut coded) = (0u8, 0u64);
     let mut sums = Sums::default();
     if !data.is_empty() {
-        let (packed, front) = packed(data, name, level, pool).map_err(fault)?;
+        // the files that nothing was cut out of, where they lie in what is left
+        let (mut whole_files, mut before, mut next) = (Vec::new(), 0, 0);
+        for &(a, b) in all_files {
+            while spans.get(next).is_some_and(|s| (s.0 + s.1) as usize <= a) {
+                before += spans[next].1 as usize;
+                next += 1;
+            }
+            if spans.get(next).is_none_or(|s| s.0 as usize >= b) {
+                whole_files.push((a - before, b - before));
+            }
+        }
+        // databases are taken apart before the filters for lines are thought of
+        let shaped = level != Level::Store && length <= SHAPE_MOST && SHAPE.load(std::sync::atomic::Ordering::Relaxed);
+        let turned = match shaped {
+            true => driver::turn_pages(&data, &whole_files, later, name, level, pool).map_err(fault)?,
+            false => None,
+        };
+        let (packed, front) = match turned {
+            Some(turned) => {
+                // a large chunk is held once while it is packed, not twice; the short form is for small ones only
+                if length > SHORT_MOST as usize {
+                    data = Vec::new();
+                }
+                match driver::pack_pages_turned(turned, name, level, pool).map_err(fault)? {
+                    Ok(packed) => (packed, Some(shape::Mode::Pages)),
+                    Err(back) => {
+                        data = back;
+                        (driver::pack(&data, name, level, pool).map_err(fault)?, None)
+                    }
+                }
+            }
+            None => packed(&data, name, level, pool).map_err(fault)?,
+        };
         // small text: the codec's other coder is tried beside its own, and the smaller of the two is kept
-        let short = match ranges.is_empty() {
-            true => driver::shorter_lone(data, level, packed.size(), pool).map_err(fault)?,
+        let short = match ranges.is_empty() && !data.is_empty() {
+            true => driver::shorter_lone(&data, level, packed.size(), pool).map_err(fault)?,
             false => None,
         };
         if let Some(stream) = short {
@@ -458,7 +548,7 @@ fn parse_head(h: &[u8; CHUNK_HEAD]) -> Option<Head> {
         sums: Sums { content: long(47), table: long(55) },
         next: 0,
     };
-    if h[0] != b'C' || head.raw == 0 || head.raw > CHUNK as u64 || head.coded > MOST_CODED as u64 || (head.mode != SHORT && head.mode & !BRANCHES > 2) {
+    if h[0] != b'C' || head.raw == 0 || head.raw > CHUNK as u64 || head.coded > MOST_CODED as u64 || (head.mode != SHORT && !matches!(head.mode & !BRANCHES, 0 | 1 | 2 | 4)) {
         return None;
     }
     if head.index_len > MOST_INDEX
@@ -543,6 +633,7 @@ fn front_of(mode: u8) -> Option<shape::Mode> {
     match mode & !BRANCHES {
         0 => None,
         1 => Some(shape::Mode::Numbers),
+        4 => Some(shape::Mode::Pages),
         _ => Some(shape::Mode::Quotes),
     }
 }
@@ -692,6 +783,25 @@ fn load_chunk(file: &mut File, pos: u64, end: u64, start: u64) -> R<Loaded> {
     let mut payload = buffer(head.payload_len as usize)?;
     file.read_exact(&mut payload).map_err(io)?;
     Ok(Loaded { head, refs, pictures, pos, index, payload })
+}
+
+/// What decoding the chunk holds: its bytes, and what its index says was opened out of packed streams in them. Only
+/// decides how many chunks are at work at once; nothing is reserved on its word. `read_index` refuses a sum above
+/// `MOST_HELD`. An index that does not read counts as nothing here: `decode_chunk` says what is wrong with it.
+fn held_by(c: &Loaded) -> u64 {
+    let Head { mode, raw, coded, payload_len, version, .. } = c.head;
+    let opened = || {
+        if mode == SHORT || coded == 0 {
+            return None;
+        }
+        let spans = merged(&c.refs, &c.pictures, raw)?;
+        let residual_len = raw - spans.iter().map(|s| s.1).sum::<u64>();
+        let (_, index) = branches(mode, &c.index, residual_len)?;
+        let groups = read_index(index, payload_len, coded, version).ok()?;
+        Some(groups.iter().map(|g| g.opened + g.pictures.iter().map(|p| p.raw).sum::<u64>()).sum::<u64>())
+    };
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(opened)).ok().flatten();
+    raw.saturating_add(opened.unwrap_or(0))
 }
 
 /// Decodes what the chunk itself holds. Needs no other chunk.
@@ -1013,7 +1123,7 @@ fn new_temp(archive: &Path) -> R<(PathBuf, File)> {
             name.push(format!("-{n}"));
         }
         let path = PathBuf::from(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fsx::may_delete(OpenOptions::new().write(true).create_new(true)).open(&path) {
             Ok(f) => return Ok((path, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
             Err(e) => return Err(at(&path)(e)),
@@ -1023,6 +1133,8 @@ fn new_temp(archive: &Path) -> R<(PathBuf, File)> {
 
 fn pack_once(root: &Path, archive: &Path, level: Level, share: bool, pool: &Pool) -> R<Totals> {
     let (temp, file) = new_temp(archive)?;
+    fsx::on_abort_remove(Some(&temp));
+    let doomed = fsx::Doomed::new(&file);
     let done = guarded(|| pack_into(root, &temp, file, level, share, pool)).and_then(|t| {
         if raws::ran_short() {
             return Err(raws::NO_MEMORY.into());
@@ -1034,6 +1146,7 @@ fn pack_once(root: &Path, archive: &Path, level: Level, share: bool, pool: &Pool
         let lack = raws::ran_short() || e.contains("NoMemory") || e.contains("gave up");
         if lack && !e.starts_with("memory ran out") { format!("{} ({e})", raws::NO_MEMORY) } else { e }
     });
+    drop(doomed); // from here on the file is renamed or removed by hand
     let mut keep = false;
     let done = done.and_then(|t| match fsx::rename_new(&temp, archive) {
         Ok(()) => Ok(t),
@@ -1053,6 +1166,7 @@ fn pack_once(root: &Path, archive: &Path, level: Level, share: bool, pool: &Pool
     if done.is_err() && !keep {
         let _ = fs::remove_file(&temp);
     }
+    fsx::on_abort_remove(None);
     done
 }
 
@@ -1107,7 +1221,8 @@ struct Job {
     refs: Vec<Ref>,
     files: Vec<(usize, usize)>,
     /// Stretches to keep as they are.
-    keep: Vec<(u64, u64)>,
+    /// The chunk begins with a later part of a database of this shape.
+    later: Option<sqlite::Geo>,    keep: Vec<(u64, u64)>,
     /// Stretches that are one whole file each.
     programs: Vec<(usize, usize)>,
     name: String,
@@ -1115,6 +1230,7 @@ struct Job {
 
 /// The chunk that is being filled.
 struct Packer {
+    later: Option<sqlite::Geo>,
     chunk: Vec<u8>,
     /// Stretches of files in it.
     ranges: Vec<(usize, usize)>,
@@ -1139,7 +1255,8 @@ impl Packer {
             return Ok(());
         }
         // what occurs twice in the chunk is the codec's to find, random or not
-        let cut = self.cutter.cut(&self.chunk, &self.ranges, self.threads);
+        // (without its pieces a chunk shares nothing)
+        let cut = optional("cutter", || self.cutter.cut(&self.chunk, &self.ranges, self.threads))?.unwrap_or_default();
         let mut by_hash: Vec<(u64, usize, usize)> = cut.iter().map(|&(at, n, hash)| (hash, at, n)).collect();
         by_hash.sort_unstable();
         let again: Vec<(usize, usize)> = by_hash
@@ -1173,7 +1290,8 @@ impl Packer {
         let files = std::mem::take(&mut self.ranges);
         let kept = keep.iter().map(|k| k.1 as usize).sum::<usize>();
         let programs = std::mem::take(&mut self.programs);
-        self.out.push(Job { data, refs, files, keep, programs, name: name.into() }, need(size - kept) + 3 * kept)?;
+        let later = self.later.take();
+        self.out.push(Job { data, refs, files, later, keep, programs, name: name.into() }, need(size - kept) + 3 * kept)?;
         Ok(())
     }
 }
@@ -1332,7 +1450,8 @@ fn take_runs(root: &Path, files: &mut Vec<Item>, threads: usize) -> R<Taken> {
                 return Ok(None);
             }
             // a few short runs in a large file are not worth taking it apart for
-            let found = xform::split(&data).filter(|(rest, _)| (data.len() - rest.len()) * 32 >= data.len());
+            let found = optional("split", || xform::split(&data))?.flatten();
+            let found = found.filter(|(rest, _)| (data.len() - rest.len()) * 32 >= data.len());
             Ok::<_, String>(found.map(|(rest, runs)| (k, stamp, crc.finalize(), size, rest, runs)))
         });
         for one in done {
@@ -1350,7 +1469,8 @@ fn take_runs(root: &Path, files: &mut Vec<Item>, threads: usize) -> R<Taken> {
             found.push((rest, found_runs, stamp));
         }
     }
-    let order = xform::order(&taken.splits);
+    // (nothing has been changed yet)
+    let Some(order) = optional("order", || xform::order(&taken.splits))? else { return Ok(Taken::default()) };
     let mut decoded: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
     for (split, (rest, runs, stamp)) in taken.splits.iter().zip(found) {
         taken.was += split.size;
@@ -1378,6 +1498,8 @@ fn read_chunks(root: &Path, files: &mut [Item], taken: &Taken, p: &mut Packer, t
     let mut bytes = 0u64;
     let mut crc = crc32fast::Hasher::new(); // of the file being read
     let most = if matches!(p.level, Level::Strong | Level::Maximum) { DOCUMENTS_MOST } else { CHUNK };
+    // the shape of the database that the last part read belongs to
+    let mut shape: Option<(usize, sqlite::Geo)> = None;
     for (parts, name) in plan(files, most) {
         let total = parts.iter().map(|x| x.len).sum::<usize>();
         let mut chunk = vec![0; total];
@@ -1443,6 +1565,12 @@ fn read_chunks(root: &Path, files: &mut [Item], taken: &Taken, p: &mut Packer, t
             bytes += n;
         }
         if total != 0 {
+            // (a big file is cut at multiples of 192 MiB, which every page size divides)
+            p.later = shape.filter(|s| parts[0].from != 0 && s.0 == parts[0].file).map(|s| s.1);
+            let last = &parts[parts.len() - 1];
+            if last.from == 0 {
+                shape = sqlite::geometry(&chunk[total - last.len..]).map(|g| (last.file, g));
+            }
             p.chunk = chunk;
             p.flush(&name)?;
         }
@@ -1465,9 +1593,7 @@ fn pack_into(root: &Path, temp: &Path, file: File, level: Level, share: bool, po
     out.put(&[level_code(level) | if small() { 0 } else { 0x80 }])?;
 
     let work = |j: Job| {
-        let any = PHOTOS.load(std::sync::atomic::Ordering::Relaxed) || raws::ON.load(std::sync::atomic::Ordering::Relaxed);
-        let files: &[_] = if any { &j.files } else { &[] };
-        encode_chunk(&j.data, &j.refs, files, &j.keep, &j.programs, &j.name, level, pool)
+        encode_chunk(j.data, &j.refs, &j.files, j.later, &j.keep, &j.programs, &j.name, level, pool)
     };
     let taken = if matches!(level, Level::Balanced | Level::Strong | Level::Maximum) && B64.load(std::sync::atomic::Ordering::Relaxed) {
         take_runs(root, &mut files, spread(pool))?
@@ -1491,6 +1617,7 @@ fn pack_into(root: &Path, temp: &Path, file: File, level: Level, share: bool, po
             Ok(())
         });
         let mut p = Packer {
+            later: None,
             chunk: Vec::new(),
             ranges: Vec::new(),
             programs: Vec::new(),
@@ -1529,7 +1656,7 @@ fn pack_into(root: &Path, temp: &Path, file: File, level: Level, share: bool, po
         return Err("limit: the list of files is larger than one chunk".into());
     }
     let catalogue_at = out.hash.size;
-    let mut parts = encode_chunk(&list, &[], &[], &[], &[], "chunk", level, pool)?;
+    let mut parts = encode_chunk(list, &[], &[], None, &[], &[], "chunk", level, pool)?;
     check_chunk(&mut parts, 0)?;
     for part in parts {
         out.put(&part)?;
@@ -1564,11 +1691,12 @@ fn open_archive(archive: &Path) -> R<(File, u64, u64)> {
     file.seek(SeekFrom::Start(length - TRAILER)).map_err(at(archive))?;
     file.read_exact(&mut tail).map_err(at(archive))?;
     let long = |i: usize| u64::from_le_bytes(tail[i..i + 8].try_into().unwrap());
-    if head[..5] == MAGIC[..5] && head[..8] != MAGIC[..] && head[..8] != MAGIC_7[..] {
+    let read = [MAGIC, MAGIC_8, MAGIC_7].iter().any(|m| head[..8] == m[..]);
+    if head[..5] == MAGIC[..5] && !read {
         let was = String::from_utf8_lossy(&head[..6]).into_owned();
-        return Err(format!("this archive is of another version of the tool ({was}); this one reads RFOLD7 and RFOLD8"));
+        return Err(format!("this archive is of another version of the tool ({was}); this one reads RFOLD7, RFOLD8 and RFOLD9"));
     }
-    if (&head[..8] != MAGIC && &head[..8] != MAGIC_7) || &tail[24..] != END || long(8) != length {
+    if !read || &tail[24..] != END || long(8) != length {
         return Err(cut());
     }
     file.seek(SeekFrom::Start(0)).map_err(at(archive))?;
@@ -1874,13 +2002,15 @@ fn restore(archive: &Path, dest: Option<&Path>, links: bool, rename: bool, pool:
     let mut ahead = File::open(archive).map_err(at(archive))?;
     std::thread::scope(|scope| -> R<()> {
     let (mut push, mut decoded) = pipe::queue(scope, drivers, budget, &work);
+    push.held_budget = HELD_IN_FLIGHT;
     let reader = scope.spawn(move || -> R<()> {
         let (mut pos, mut start) = (HEADER, 0u64);
         while pos < catalogue_at {
             let loaded = load_chunk(&mut ahead, pos, catalogue_at, start)?;
             (pos, start) = (loaded.head.next, start + loaded.head.raw);
             let size = loaded.head.raw as usize;
-            push.push(loaded, size)?;
+            let held = held_by(&loaded).try_into().unwrap_or(usize::MAX);
+            push.push_held(loaded, size, held)?;
         }
         Ok(())
     });
@@ -2148,6 +2278,18 @@ fn main() -> ExitCode {
             _ => words.push(PathBuf::from(a)),
         }
     }
+    // a step that fails is passed over, or ends as an error with its own message: the runtime's report of a panic would
+    // only frighten. RUST_BACKTRACE brings it back. Where memory is what failed, one quiet line says so: the program
+    // may end before it can say anything else.
+    if std::env::var_os("RUST_BACKTRACE").is_none() {
+        std::panic::set_hook(Box::new(|what| {
+            let text = what.payload().downcast_ref::<String>().map(String::as_str);
+            let text = text.or_else(|| what.payload().downcast_ref::<&str>().copied()).unwrap_or("");
+            if raws::ran_short() || text.contains("memory") || text.contains("Memory") {
+                eprintln!("note: memory ran short");
+            }
+        }));
+    }
     let command = words.first().and_then(|w| w.to_str()).unwrap_or("").to_string();
     if !matches!((command.as_str(), words.len()), ("pack" | "unpack", 3) | ("test", 2)) {
         return usage();
@@ -2160,7 +2302,7 @@ fn main() -> ExitCode {
     raws::ON.store(raw.unwrap_or(level != Level::Fast), std::sync::atomic::Ordering::Relaxed);
     let start = Instant::now();
     let done = match command.as_str() {
-        "pack" => pack(&words[1], &words[2], level, share, &pool),
+        "pack" => guarded(|| pack(&words[1], &words[2], level, share, &pool)),
         "unpack" => unpack(&words[1], &words[2], links, rename, &pool),
         _ => fsx::full(&words[1]).map_err(at(&words[1])).and_then(|a| guarded(|| restore(&a, None, links, rename, &pool))),
     };
@@ -2181,6 +2323,40 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The optional step that is made to fail.
+    static FAIL: std::sync::Mutex<&str> = std::sync::Mutex::new("");
+
+    pub(super) fn forced(step: &str) {
+        let wanted = *FAIL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(wanted != step, "forced failure of {step}");
+    }
+
+    /// Every optional step fails in turn; the folder must still pack and come back. Run it alone, as the step is named
+    /// for the whole program: cargo test each_step_may_fail -- --ignored
+    #[test]
+    #[ignore]
+    fn each_step_may_fail() {
+        let d = scratch("faults");
+        fs::create_dir(d.join("in")).unwrap();
+        let table: String = (0..20000).map(|i| format!("{i},{},item {}\n", i * 7 % 1000, i % 50)).collect();
+        fs::write(d.join("in/t.csv"), &table).unwrap();
+        fs::write(d.join("in/u.csv"), &table).unwrap();
+        let run = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoh".repeat(200);
+        fs::write(d.join("in/p.html"), format!("<img src=\"data:image/png;base64,{run}\">\n").repeat(20)).unwrap();
+        let pool = Pool::new(2).unwrap();
+        for step in ["", "pictures", "add_raw", "arm", "shape", "split", "order", "cutter"] {
+            *FAIL.lock().unwrap() = step;
+            let (a, out) = (d.join(format!("a{step}")), d.join(format!("o{step}")));
+            pack(&d.join("in"), &a, Level::Strong, true, &pool).unwrap_or_else(|e| panic!("{step}: {e}"));
+            unpack(&a, &out, true, false, &pool).unwrap_or_else(|e| panic!("{step}: {e}"));
+            for name in ["t.csv", "u.csv", "p.html"] {
+                assert_eq!(fs::read(d.join("in").join(name)).unwrap(), fs::read(out.join(name)).unwrap(), "{step} {name}");
+            }
+        }
+        *FAIL.lock().unwrap() = "";
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("theevuzip-test-{}-{name}", std::process::id()));
@@ -2430,7 +2606,7 @@ mod tests {
         let text = b"hello, this is a short readme.\nhello, this is a short readme.\nPlease read the manual before you start the machine.\n";
         let binary = [&text[..], b"\0", &text[..]].concat();
         for level in [Level::Fast, Level::Balanced, Level::Strong, Level::Maximum] {
-            let mut short = encode_chunk(text, &[], &[], &[], &[], "chunk", level, &pool).unwrap();
+            let mut short = encode_chunk(text.to_vec(), &[], &[], None, &[], &[], "chunk", level, &pool).unwrap();
             assert_eq!(short[0][1], SHORT);
             assert_eq!(check_chunk(&mut short, 0), Ok(text.len() as u64));
             for k in 0..short[4].len() {
@@ -2448,7 +2624,7 @@ mod tests {
             let mut bad = short.clone();
             bad[0][10] ^= 1;
             assert!(check_chunk(&mut bad, 0).is_err());
-            let mut parts = encode_chunk(&binary, &[], &[], &[], &[], "chunk", level, &pool).unwrap();
+            let mut parts = encode_chunk(binary.to_vec(), &[], &[], None, &[], &[], "chunk", level, &pool).unwrap();
             assert_eq!(check_chunk(&mut parts, 0), Ok(binary.len() as u64));
             // no coded content, a payload all the same
             let mut bad = parts.clone();
@@ -2501,7 +2677,7 @@ mod tests {
             .map(|i| Item { kind: Kind::File, name: format!("an-ordinary-file-name-{i:07}.txt").into_bytes(), time: 1_700_000_000, size: i % 900, crc: i as u32, target: Vec::new() })
             .collect();
         let list = catalogue(&items);
-        let mut chunk = encode_chunk(&list, &[], &[], &[], &[], "catalogue", Level::Strong, &pool).unwrap();
+        let mut chunk = encode_chunk(list.to_vec(), &[], &[], None, &[], &[], "catalogue", Level::Strong, &pool).unwrap();
         check_chunk(&mut chunk, 0).unwrap();
         assert_eq!(parse_catalogue(&list, true).unwrap().0.len(), items.len());
     }

@@ -36,6 +36,7 @@ const SLICE: usize = 8 << 20;
 pub struct NoMemory;
 
 pub fn no_memory() -> ! {
+    super::heap::refusal();
     std::panic::resume_unwind(Box::new(NoMemory))
 }
 

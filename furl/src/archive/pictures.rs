@@ -356,6 +356,31 @@ const COMPANY: usize = 15;
 /// the quickest level, the picture coder has nothing to add and is not asked.
 const CLOSE: usize = 65;
 
+/// About this many bytes of a company's scanlines are looked at to judge it, in this many runs of pictures that follow
+/// each other, spread evenly over the company.
+const JUDGED_COMPANY: usize = 48 << 20;
+const RUNS: usize = 8;
+
+/// Which pictures of a company are looked at. It depends on their sizes only.
+pub fn judged(company: &[&[u8]]) -> Vec<bool> {
+    let total: usize = company.iter().map(|c| c.len()).sum();
+    if total <= JUDGED_COMPANY {
+        return crate::base::heap::gather(company.iter().map(|_| true));
+    }
+    // a run begins with the first picture at or after every step, and goes on until it has its share
+    let step = total / RUNS;
+    let (mut at, mut next, mut left) = (0, 0, 0usize);
+    crate::base::heap::gather(company.iter().map(|c| {
+        if left == 0 && at >= next {
+            (left, next) = (JUDGED_COMPANY / RUNS, (at / step + 1) * step);
+        }
+        let take = left != 0;
+        left = left.saturating_sub(c.len());
+        at += c.len();
+        take
+    }))
+}
+
 /// The pieces of scanlines that stand for them: chosen by their content, so that they are found again wherever they
 /// lie, each counted once. Flat stretches and short patterns say nothing and are left out.
 fn pieces(lines: &[u8]) -> Vec<u64> {
@@ -410,9 +435,9 @@ pub fn together(company: &[&[u8]], level: Level, threads: usize) -> Res<usize> {
     packed_size(&all, level, threads)
 }
 
-/// What `one` adds to the company, and what it comes to by itself, both by the quickest level. No more than the first
-/// megabytes of the company are looked at.
-pub fn added(company: &[&[u8]], one: &[u8], pool: &Pool) -> Res<(usize, usize)> {
+/// The first megabytes of the company, which is all that is looked at of it, and what they come to by the quickest
+/// level.
+pub fn near<'a>(company: &[&'a [u8]], pool: &Pool) -> Res<(Vec<&'a [u8]>, usize)> {
     let mut room = 8 << 20;
     let mut near: Vec<&[u8]> = Vec::new();
     for c in company {
@@ -420,9 +445,15 @@ pub fn added(company: &[&[u8]], one: &[u8], pool: &Pool) -> Res<(usize, usize)> 
         near.push(&c[..n]);
         room -= n;
     }
-    let before = together(&near, Level::Fast, pool.size())?;
-    near.push(one);
-    let added = together(&near, Level::Fast, pool.size())?.saturating_sub(before);
+    let size = together(&near, Level::Fast, pool.size())?;
+    Ok((near, size))
+}
+
+/// What `one` adds to what `near` has given, and what it comes to by itself, both by the quickest level.
+pub fn added(near: &[&[u8]], before: usize, one: &[u8], pool: &Pool) -> Res<(usize, usize)> {
+    let mut all = near.to_vec();
+    all.push(one);
+    let added = together(&all, Level::Fast, pool.size())?.saturating_sub(before);
     Ok((added, packed_size(one, Level::Fast, 1)?))
 }
 
@@ -476,7 +507,10 @@ pub fn store(shape: Shape, raw: &[u8], effort: Effort, pool: &Pool) -> Res<Offer
     let mut made: [Option<Vec<u8>>; 2] = [None, None];
     let mut filtered = 0;
     // beside the picture coder's thread
-    let apart = pool.size().saturating_sub(1).max(1);
+    // A small one has no work for many: threads of its own for each of them would only be started and stopped. What
+    // comes out is the same with any number.
+    let own = pool.size().min(1 + (raw.len() >> 21));
+    let apart = own.min(pool.size().saturating_sub(1).max(1));
     {
         let mut tasks: [(&mut Option<Vec<u8>>, Option<&mut usize>); 2] = {
             let [a, b] = &mut made;
@@ -504,7 +538,7 @@ pub fn store(shape: Shape, raw: &[u8], effort: Effort, pool: &Pool) -> Res<Offer
     // plain lines are asked about properly only where the quickest level comes near the picture coder
     let coded = webp_form.as_ref().map_or(usize::MAX, |w| w.len());
     let plain = match quick < coded.saturating_add(coded / 4) {
-        true => packed_size(&lines_form, effort.2, pool.size())?,
+        true => packed_size(&lines_form, effort.2, own)?,
         false => usize::MAX,
     };
     let (best, size) = match webp_form {
