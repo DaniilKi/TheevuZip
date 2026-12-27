@@ -1,0 +1,9 @@
+[package]
+name = "winshim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The few Windows calls that Furl's codecs make, on Linux"
+
+[lib]
+path = "lib.rs"

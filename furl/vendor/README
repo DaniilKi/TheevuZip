@@ -1,0 +1,9 @@
+Four crates from static.crates.io, unpacked and unchanged, fetched 2026-12-26. SHA-256 of the
+.crate files, equal to those of the crates.io index:
+brotli 9.1.6 (804049 B)              3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2
+brotli-decompressor 6.4.2 (308361 B) 968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2
+alloc-no-stdlib 3.0.0 (10450 B)      c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a
+alloc-stdlib 0.3.0 (6922 B)          0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1
+No build scripts, no procedural macros. The decoder and the two allocator crates forbid unsafe code unless their
+feature "unsafe" (or "ffi-api") is on; we turn on neither. The encoder crate's unsafe code is in its C interface
+(feature "ffi-api", off) and its tests.

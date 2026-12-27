@@ -1,0 +1,50 @@
+[package]
+name = "theevuzip"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "TheevuZip packs a folder into one smaller file. Research code, not proved."
+
+[dependencies]
+furl-linux = { path = "furl" }
+crc32fast = "1.5"
+photo-module = { path = "photo-module" }
+raw-module = { path = "raw-module" }
+
+# crates kept beside the library (see furl/vendor/README)
+[patch.crates-io]
+brotli = { path = "furl/vendor/brotli-9.1.6" }
+brotli-decompressor = { path = "furl/vendor/brotli-decompressor-6.4.2" }
+alloc-no-stdlib = { path = "furl/vendor/alloc-no-stdlib-3.0.0" }
+alloc-stdlib = { path = "furl/vendor/alloc-stdlib-0.3.0" }
+image-webp = { path = "furl/vendor/image-webp-0.2.5" }
+byteorder-lite = { path = "furl/vendor/byteorder-lite-0.1.0" }
+quick-error = { path = "furl/vendor/quick-error-2.0.1" }
+libwebp-rs = { path = "furl/vendor/libwebp-rs-0.1.1" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+# no paths of the build machine in the program
+trim-paths = "all"
+
+# the same code and checks without the slow whole-program link: cargo test --profile quick
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 256
+opt-level = 1
+
+[profile.quick.package.theevuzip]
+opt-level = 0
+
+# the tests pack real data: without this they take many times longer
+[profile.dev]
+opt-level = 2
+
+[workspace]
+exclude = ["vendor", "furl/vendor", "photo-module/vendor"]

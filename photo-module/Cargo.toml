@@ -1,0 +1,11 @@
+[package]
+name = "photo-module"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT AND Apache-2.0"
+description = "Lossless JPEG packing with Microsoft's Rust port of Lepton"
+
+[dependencies]
+lepton_jpeg = { path = "vendor/lepton_jpeg" }
+crc32fast = "1.5"

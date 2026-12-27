@@ -1,0 +1,33 @@
+[package]
+name = "furl-linux"
+version = "1.4.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "The codecs of Furl 47bb28d, changed, with the lane choice and the drivers"
+
+[dependencies]
+# brotli's coder for small text files alone (archive/lone.rs). Vendored, so builds stay offline; see vendor/README.
+brotli = "=9.1.6"
+brotli-decompressor = "=6.4.2"
+alloc-no-stdlib = "=3.0.0"
+# PNG pictures (archive/pictures.rs): restored by image-webp, packed by libwebp-rs, a port of libwebp. Both vendored.
+image-webp = "=0.2.5"
+webp = { package = "libwebp-rs", version = "=0.1.1" }
+
+[features]
+default = []
+trace = []
+split = []
+bwt-checks = []
+testing = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "allow"
+dead_code = "allow"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(not(windows))'.dependencies]
+winshim = { path = "winshim" }

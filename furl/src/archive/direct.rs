@@ -1,0 +1,909 @@
+//! The direct way to pack a group, for the levels where time counts.
+//!
+//! A short look at samples tells everything that one block has to know of the others. Then every block is a single task,
+//! from the file or the group's memory to the finished payload. What a task works on stays in its cache, no thread waits
+//! for another one, and the longest tasks come first, so that all threads run out of work at about the same time.
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::classify::{Look, Survey, TRIAL, TrialSpace, try_middle};
+use super::group::{Owner, PATIENCE, RawBytes, RawGroup, Read};
+use super::index::{CODE, Codec, Lane, NARROW, Piece, REPEATS, REVERSED, WORDS};
+use super::pieces::*;
+use super::thorough::{encode_little_text, encode_programs};
+use crate::Level;
+use crate::base::aside::Aside;
+use crate::base::bytes::ByteWriter;
+use crate::base::hash::{HASH_LEAF, hash_leaf};
+use crate::base::heap::{self, Roomy};
+use crate::base::memory::{Arena, Stock, outside};
+use crate::base::per_thread::PerThread;
+use crate::base::pool::Priority;
+use crate::base::{Apart, Buffer, Res, SLACK, trace};
+use crate::codec::text::words::Dictionary;
+use crate::codec::text::{lzp, wide};
+use crate::codec::{bwt, exe, lz, quick, runs, samples};
+
+const M: u64 = 1 << 20;
+
+/// The size of a quick block of level -1 for what is not text, from the amount of it. Longer blocks find more: matches
+/// reach farther back. An eighth of the amount in whole MiB still gives eight threads a block each.
+fn fast_block(total: u64) -> u64 {
+    (total.div_ceil(M).div_ceil(8) * M).clamp(M, 3 * M)
+}
+
+#[derive(Clone, Copy)]
+struct Manner {
+    // Bytes of text and of tables that are sorted together. 0: that is left to the quick codec.
+    text: u64,
+    table: u64,
+    /// Programs get the LZ codec, with the search of the quick one.
+    strong: bool,
+    /// The quick codec gets its longer match table.
+    long_table: bool,
+    /// Marked-up text gets quick blocks of more than 1 MiB, in which matches reach farther back.
+    longer_blocks: bool,
+}
+/// LZ is far ahead on a stretch of much text if it makes less than this percent of what sorting makes of it. So many
+/// stretches of the sixteen that are tried have to be like that for LZ to get the choice.
+const FAR_AHEAD: u64 = 85;
+const STRETCHES_AHEAD: usize = 3;
+const QUICKEST: Manner = Manner { text: 0, table: 0, strong: false, long_table: false, longer_blocks: false };
+/// Level -1.
+const FAST: Manner = Manner { long_table: true, longer_blocks: true, ..QUICKEST };
+const STANDARD: Manner = Manner { text: 16 * M, table: 16 * M, strong: true, long_table: false, longer_blocks: false };
+
+/// Symbols coded in one go.
+const SORTED_PART: usize = (M * 3 / 4) as usize;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Sorted,
+    Strong,
+    Quick,
+    Samples,
+    Stored,
+}
+
+/// A block to be made of neighbouring pieces.
+#[derive(Clone, Copy)]
+struct Task {
+    way: Way,
+    lane: Lane,
+    first: usize,
+    last: usize,
+    size: u64,
+    /// So much is probably going to be left of it ...
+    left: u64,
+    /// ... and so much of it is machine code.
+    code: u64,
+}
+impl Task {
+    /// About how many nanoseconds it takes. What does not shrink takes longer, and so does code, because of the filter.
+    fn cost(&self) -> u64 {
+        const READ: [u64; 5] = [20, 5, 8, 12, 1];
+        const WRITTEN: [u64; 5] = [40, 28, 0, 35, 0];
+        const FILTER: u64 = 10;
+        let way = self.way as usize;
+        self.size * READ[way] + self.left * WRITTEN[way] + self.code * FILTER
+    }
+}
+
+/// Blocks to be made, and the pieces they consist of.
+#[derive(Default)]
+struct Plan {
+    works: Vec<Work>,
+    tasks: Vec<Task>,
+    /// Of the blocks in the archive.
+    places: Vec<usize>,
+}
+impl Plan {
+    /// Puts neighbouring pieces into blocks of at most `most` bytes.
+    fn add_blocks(&mut self, way: Way, lane: Lane, first: usize, last: usize, most: u64) {
+        let begin = self.tasks.len();
+        for i in first..last {
+            let w = &self.works[i];
+            let size = u64::from(w.piece.size);
+            if self.tasks.len() == begin || self.tasks.last().is_some_and(|t| t.size + size > most) {
+                self.tasks.add(Task { way, lane, first: i, last: i, size: 0, left: 0, code: 0 });
+            }
+            let code: u64 = w.regions.iter().map(|r| u64::from(r.size)).sum();
+            let t = self.tasks.last_mut().unwrap();
+            t.last = i + 1;
+            t.size += size;
+            t.left += size * u64::from(w.percent) / 100;
+            t.code += size * code / size.min(TRIAL as u64).max(1);
+        }
+    }
+    /// The longest tasks come first. In the archive the blocks lie as they will probably be ready, so that few of them have
+    /// to wait for others in memory. That is worked out for a certain number of threads, whatever there are: the archive
+    /// must not depend on it.
+    fn put_in_order(&mut self) {
+        self.tasks.sort_by_key(|t| core::cmp::Reverse(t.cost()));
+        const THREADS: usize = 32;
+        let mut busy = [0u64; THREADS];
+        let mut end_of = |t: &Task| {
+            let first = busy.iter_mut().min_by_key(|x| **x).unwrap(); // the first of the least
+            *first += t.cost();
+            *first
+        };
+        let ends: Vec<u64> = heap::gather(self.tasks.iter().map(&mut end_of));
+        let mut order: Vec<usize> = heap::gather(0..self.tasks.len());
+        order.sort_by_key(|&i| ends[i]);
+        self.places = heap::filled(0, order.len());
+        for (place, i) in order.into_iter().enumerate() {
+            self.places[i] = place;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Filter {
+    encoder: exe::Encoder,
+    main: Buffer<u8>,
+    side: Vec<u8>,
+}
+
+/// Blocks and checksums that nobody has begun yet: how many there are is only known after a while.
+const UNKNOWN: i64 = 1 << 40;
+
+struct Direct<'a> {
+    p: &'a Pieces<'a>,
+    /// Where the bytes come from if they are not in memory.
+    read: Option<Read<'a>>,
+    /// Checksums that are still to be made.
+    leaves: &'a [AtomicU64],
+    nearly_done: Option<&'a (dyn Fn() + Sync)>,
+    manner: Manner,
+    arenas: &'a Stock<Arena>,
+    words: OnceLock<Dictionary>,
+    filters: Stock<Filter>,
+    to_begin: AtomicI64,
+    told: AtomicBool,
+    /// Pieces of programs, set aside for the thorough way. None: programs are packed like everything else.
+    programs: Option<Mutex<Vec<Work>>>,
+}
+
+/// What a task does with its pieces: nobody else uses them at the time.
+type Own<'a> = &'a mut [Work];
+
+impl<'a> Direct<'a> {
+    /// For a group in memory.
+    fn new(p: &'a Pieces<'a>, manner: Manner, arenas: &'a Stock<Arena>) -> Self {
+        Self {
+            p,
+            read: None,
+            leaves: &[],
+            nearly_done: None,
+            manner,
+            arenas,
+            words: OnceLock::new(),
+            filters: Stock::new(),
+            to_begin: AtomicI64::new(UNKNOWN),
+            told: AtomicBool::new(false),
+            programs: None,
+        }
+    }
+    /// Those of text, if there are any.
+    fn words(&self) -> Option<&Dictionary> {
+        self.words.get().filter(|w| !w.is_empty())
+    }
+
+    /// Copies a stretch of live data out of the file.
+    fn copy(&self, read: Read, offset: u64, to: &mut [u8]) {
+        let mut done = 0;
+        self.p.live.each(offset, to.len() as u64, |at, n| {
+            read(at, &mut to[done..done + n as usize]);
+            done += n as usize;
+        });
+    }
+
+    // ---- decisions
+
+    /// If the group lies in one file, pieces end where the leaves of its checksum do: whoever reads one then has all it
+    /// takes to make the checksum as well.
+    fn cut(&self, e: &Extent, size: u64, out: &mut Vec<Work>) {
+        if self.p.files.len() != 1 {
+            return Pieces::cut(e, size, out, true);
+        }
+        let live = &self.p.live;
+        let step = size.min(HASH_LEAF as u64);
+        let (mut at, end) = (e.offset, e.offset + e.size);
+        while at < end {
+            let border = live.live_at((live.raw_at(at) / step + 1) * step);
+            let stop = border.clamp(at + 1, end);
+            let size_here = stop - at;
+            let prose = if e.prose * 4 > e.size * 3 { size_here } else { 0 };
+            Pieces::cut(&Extent { offset: at, size: size_here, look: e.look, prose }, size, out, true);
+            at = stop;
+        }
+    }
+
+    /// JSON, XML and their like, where names and values come back after megabytes. Judged by the quotation marks or the
+    /// angle brackets in eight stretches spread over the text: at least one byte in 20 or in 25.
+    fn marked_up(&self, extents: &[Extent]) -> bool {
+        const STRETCH: u64 = 8 << 10;
+        let total: u64 = extents.iter().map(|e| e.size).sum();
+        let mut room = Buffer::new();
+        let (mut seen, mut quotes, mut brackets) = (0usize, 0usize, 0usize);
+        let (mut extents, mut before) = (extents.iter(), 0);
+        let mut e = extents.next();
+        for k in 0..8 {
+            let wanted = total * (2 * k + 1) / 16;
+            while let Some(x) = e.filter(|x| before + x.size <= wanted) {
+                before += x.size;
+                e = extents.next();
+            }
+            let Some(x) = e else { break };
+            let size = (before + x.size - wanted).min(STRETCH) as usize;
+            let bytes = unsafe { self.p.live.view(self.p.raw, x.offset + (wanted - before), size, &mut room) };
+            seen += bytes.len();
+            quotes += bytes.iter().filter(|&&b| b == b'"').count();
+            brackets += bytes.iter().filter(|&&b| b == b'<').count();
+        }
+        quotes * 20 >= seen || brackets * 25 >= seen
+    }
+
+    /// Whether LZ is far ahead on a good part of this text, as it is on many logs: sixteen stretches spread over the
+    /// text are tried both ways. No sum of the sizes tells: in a log, stretches that LZ makes half of stand beside
+    /// stretches that sorting does far better on, and LZ or sorting is chosen for every piece by itself anyway.
+    fn matches_far_ahead(&self, extents: &[Extent]) -> Res<bool> {
+        const STRETCH: u64 = 128 << 10;
+        const STRETCHES: u64 = 16;
+        let total: u64 = extents.iter().map(|e| e.size).sum();
+        let (mut extents, mut before) = (extents.iter(), 0);
+        let mut e = extents.next();
+        let mut at = Vec::new();
+        for k in 0..STRETCHES {
+            let wanted = total * (2 * k + 1) / (2 * STRETCHES);
+            while let Some(x) = e.filter(|x| before + x.size <= wanted) {
+                before += x.size;
+                e = extents.next();
+            }
+            let Some(x) = e else { break };
+            let size = (before + x.size - wanted).min(STRETCH) as usize;
+            at.add((x.offset + (wanted - before), size, false));
+        }
+        self.p.job.pool.each_of(&mut at, Priority::Urgent, |_, (offset, size, far_ahead)| {
+            self.p.job.check()?;
+            let _span = trace::span("trial");
+            let mut room = Buffer::new();
+            let data = unsafe { self.p.live.view(self.p.raw, *offset, *size, &mut room) };
+            let x = try_middle(data, *size, None, lz::Effort::Normal, &mut TrialSpace::default());
+            *far_ahead = (x.matched as u64) * 100 < x.sorted as u64 * FAR_AHEAD;
+            Ok(())
+        })?;
+        Ok(at.iter().filter(|x| x.2).count() >= STRETCHES_AHEAD)
+    }
+
+    fn plan_text(&self, extents: &[Extent], survey: &Survey) -> Plan {
+        let mut plan = Plan::default();
+        let total: u64 = extents.iter().map(|e| e.size).sum();
+        let sorted = self.manner.text != 0;
+        // small amounts are cut finer, so that many threads have something to do
+        let block = if sorted {
+            (total / 8).clamp(3 * M / 2, self.manner.text)
+        } else if self.manner.longer_blocks && total > 8 * M && self.marked_up(extents) {
+            // an eighth, so that eight threads have something to do
+            (total / 8).clamp(2 * M, quick::MAX_BLOCK as u64)
+        } else {
+            // Other text does not gain from longer blocks, and columns of numbers lose several percent.
+            M
+        };
+        for e in extents {
+            self.cut(e, M.min(block / 2), &mut plan.works);
+        }
+        self.p.look_closer(&mut plan.works, survey);
+        plan.add_blocks(if sorted { Way::Sorted } else { Way::Quick }, Lane::Text, 0, plan.works.len(), block);
+        plan
+    }
+
+    /// If there is a `certain`, it gets the blocks for which no sample has to be tried, before that is done for the
+    /// others.
+    fn plan_binary(
+        &self, extents: &[Extent], survey: &Survey, certain: Option<&mut dyn FnMut(Plan) -> Res>,
+    ) -> Res<Plan> {
+        let p = self.p;
+        let mut works = Vec::new();
+        // The less there is, the finer it is cut: no block may take longer than all others together do with many threads.
+        let step = if (p.raw.len() as u64) < 64 * M { M / 2 } else { M };
+        const { assert!(quick::MAX_BLOCK as u64 >= M) };
+        for e in p.end_at_files(extents) {
+            self.cut(&e, step, &mut works);
+        }
+        p.look_closer(&mut works, survey);
+        // A sample from the middle of every piece. It begins at a multiple of 64, so that numbers begin at the same places as
+        // counted from the beginning of the piece.
+        const WHOLE: u32 = TRIAL as u32;
+        let place = |w: &Work| w.piece.size.saturating_sub(WHOLE) / 2 & !63;
+        /// Whoever samples holds the owner of the group.
+        unsafe fn sample<'b>(p: &Pieces, w: &Work, place: u32, room: &'b mut Buffer<u8>) -> &'b [u8] {
+            let size = w.piece.size.min(WHOLE) as usize;
+            p.live.view(p.raw, w.piece.offset + u64::from(place), size, room)
+        }
+        p.job.pool.each_of(&mut works, Priority::Urgent, |_, w| {
+            if w.look == Look::Random {
+                return Ok(());
+            }
+            p.job.check()?;
+            let _span = trace::span("find code");
+            thread_local!(static ROOM: PerThread<Buffer<u8>> = const { PerThread::new() });
+            PerThread::with(&ROOM, |room| {
+                let at = place(w);
+                let bytes = unsafe { sample(p, w, at, room) };
+                Pieces::find_code(bytes, p.place_in_file(&w.piece).wrapping_add(at), &mut w.regions);
+                if w.regions.is_empty() {
+                    if !crate::base::ablate::off(crate::base::ablate::SAMPLES) {
+                    w.shape = samples::guess(bytes);
+                }
+                }
+            });
+            Ok(())
+        })?;
+        let total: u64 = works.iter().map(|w| u64::from(w.piece.size)).sum();
+        // an eighth: the sort finds more in a longer block, and eight of them still run side by side
+        let most_sorted = (total / 8).clamp(step, self.manner.table.max(step));
+        let strong = self.manner.strong;
+        let most_quick = if self.manner.longer_blocks { fast_block(total) } else { M };
+        // What follows each other and is of the same kind shares blocks.
+        let arrange = |parties: &[Party], works: &mut [Work], belongs: &dyn Fn(&Party) -> bool| {
+            let mut plan = Plan::default();
+            let (mut way, mut lane, mut first) = (Way::Sorted, Lane::Stored, 0);
+            let close = |plan: &mut Plan, way: Way, lane: Lane, first: &mut usize| {
+                let most = match way {
+                    Way::Sorted => most_sorted,
+                    Way::Stored => 4 * M,
+                    Way::Samples => 1,
+                    Way::Strong => M,
+                    Way::Quick if lane == Lane::Text => M,
+                    Way::Quick => most_quick,
+                };
+                plan.add_blocks(way, lane, *first, plan.works.len(), most);
+                *first = plan.works.len();
+            };
+            for x in parties.iter().filter(|x| belongs(x)) {
+                let (now, into) = match x.fate {
+                    Fate::Samples => (Way::Samples, Lane::Samples),
+                    Fate::Table => (Way::Sorted, Lane::Table),
+                    Fate::Dense => (Way::Quick, Lane::Stored),
+                    Fate::Stored => (Way::Stored, Lane::Stored),
+                    Fate::Matched => (if strong { Way::Strong } else { Way::Quick }, Lane::Code),
+                };
+                let own = &mut works[x.first..x.last];
+                if now == Way::Strong
+                    && let Some(programs) = &self.programs
+                {
+                    let mut set = programs.lock().unwrap_or_else(|e| e.into_inner());
+                    for w in own {
+                        w.percent = x.percent;
+                        set.add(core::mem::take(w));
+                    }
+                    continue;
+                }
+                if now != way || into != lane {
+                    close(&mut plan, way, lane, &mut first);
+                }
+                (way, lane) = (now, into);
+                for w in &mut works[x.first..x.last] {
+                    w.percent = x.percent;
+                    plan.works.add(core::mem::take(w));
+                }
+            }
+            close(&mut plan, way, lane, &mut first);
+            plan
+        };
+        let early = certain.is_some();
+        let mut certain = certain;
+        let mut hand_over = |parties: &[Party], works: &mut [Work]| match &mut certain {
+            Some(certain) => certain(arrange(parties, works, &|x| !x.asked)),
+            None => Ok(()),
+        };
+        let least = if self.manner.table != 0 { M } else { NEVER };
+        let parties = p.decide(
+            &mut works,
+            |w, room| unsafe { sample(p, w, place(w), room) },
+            TRIAL,
+            least,
+            lz::Effort::Quick,
+            false, self.arenas,
+            Some(&mut hand_over),
+        )?;
+        Ok(arrange(&parties, &mut works, &|x| x.asked || !early))
+    }
+
+    // ---- work
+
+    /// The bytes of a piece, in memory of its own or not. Makes its checksum as well, if it is that kind of piece.
+    fn open<'b>(&self, w: &Work, room: &'b mut Buffer<u8>) -> &'b [u8] {
+        let (offset, size) = (w.piece.offset, w.piece.size as usize);
+        let Some(read) = self.read else {
+            // Memory that nobody keeps may be there or not: better to notice that every time.
+            assert!(w.owner.is_some(), "nobody keeps the group's memory");
+            return unsafe { self.p.live.view(self.p.raw, offset, size, room) };
+        };
+        let Some(leaf) = w.leaf else {
+            room.resize(size);
+            self.copy(read, offset, room);
+            room.clear_slack();
+            return room;
+        };
+        self.read_leaf(read, leaf, room);
+        &room[self.p.live.raw_at(offset) as usize - leaf * HASH_LEAF..][..size]
+    }
+    /// Reads all of a leaf and makes its checksum.
+    fn read_leaf(&self, read: Read, leaf: usize, room: &mut Buffer<u8>) {
+        let at = leaf * HASH_LEAF;
+        room.resize(HASH_LEAF.min(self.p.raw.len() - at));
+        read(at as u64, room);
+        room.clear_slack();
+        self.leaves[leaf].store(hash_leaf(room, 0), Ordering::Relaxed);
+    }
+    /// Nobody needs the group's memory for these pieces any more. The next group may be waiting for it.
+    fn let_go(own: Own) {
+        for w in own {
+            w.owner = None;
+        }
+    }
+    /// Text in UTF-16 becomes UTF-8.
+    fn narrowed<'b>(w: &mut Work, bytes: &'b [u8], room: &'b mut Buffer<u8>) -> &'b [u8] {
+        if !w.wide {
+            return bytes;
+        }
+        let _span = trace::span("narrow");
+        room.resize(wide::narrow_bound(bytes.len()) + SLACK);
+        let size = unsafe { wide::narrow(bytes, room.mut_ptr(), &mut Vec::new()) };
+        if size == 0 {
+            return bytes;
+        }
+        w.piece.transform |= NARROW;
+        w.piece.narrow = size as u32;
+        &room[..size]
+    }
+
+    /// To be called by every task, with 1. Tells whoever is waiting for it that the group is nearly done.
+    fn begin(&self, tasks: i64) {
+        let left = self.to_begin.fetch_sub(tasks, Ordering::AcqRel) - tasks;
+        let Some(nearly_done) = self.nearly_done else { return };
+        if left <= 2 * self.p.job.pool.size() as i64 && !self.told.swap(true, Ordering::AcqRel) {
+            nearly_done();
+        }
+    }
+    fn make(&self, t: &Task, place: usize, own: Own, slot: Slot) -> Res {
+        self.begin(1);
+        self.p.job.check()?;
+        lz::WORK.set(0);
+        let (payload, codec) = {
+            let arena = self.arenas.take();
+            let _use = unsafe { arena.enter() };
+            match t.way {
+                Way::Sorted => (self.sort(t, own)?, Codec::Sorted),
+                Way::Strong => (self.matches(t, own), Codec::Lz),
+                Way::Quick => (self.matches(t, own), Codec::Quick),
+                Way::Samples => (self.predict(&mut own[0])?, Codec::Samples),
+                Way::Stored => (self.store_as_it_is(t, own), Codec::Stored),
+            }
+        };
+        let pieces: Vec<Piece> = heap::gather(own.iter().map(|w| w.piece));
+        let mut block = Pieces::finish(codec, t.lane, pieces, &payload);
+        block.work = lz::WORK.get();
+        self.p.job.done(t.size);
+        self.p.sequence.put(slot, place, block, payload)
+    }
+
+    // Memory is taken and given back like plates from a pile, so that every step works on what the one before has left in
+    // the cache.
+
+    fn sort(&self, t: &Task, own: Own) -> Res<Buffer<u8>> {
+        let room: usize = own.iter().map(|w| lzp::bound(w.piece.size as usize)).sum();
+        let mut plain = Buffer::<u8>::with_size(room + SLACK);
+        let n = self.prepare_to_sort(t, own, &mut plain);
+        plain[n..n + SLACK].fill(0);
+        let mut sorted = Buffer::<u8>::with_size(n + SLACK);
+        let mut starts = [0; bwt::MAX_LANES];
+        let starts = &mut starts[..lanes_for(n)];
+        {
+            let _span = trace::span("sort");
+            let mut space = bwt::Workspace::default();
+            unsafe { bwt::forward(plain.ptr(), n, sorted.mut_ptr(), starts, &mut space) };
+        }
+        self.p.job.check()?;
+        let _span = trace::span("runs");
+        let parts = ((n + SORTED_PART / 2) / SORTED_PART).max(1);
+        let mut out = Buffer::<u8>::with_size(runs::bound(n) + parts * 1024);
+        let mut space = runs::Workspace::default();
+        let (mut sizes, mut to) = (vec![0; parts], 0);
+        for (k, coded) in sizes.iter_mut().enumerate() {
+            let (a, b) = (part_begin(n, k, parts), part_begin(n, k + 1, parts));
+            let size = unsafe { runs::encode(sorted.ptr().add(a), b - a, out.mut_ptr().add(to), &mut space) };
+            if size < b - a {
+                *coded = size; // 0: goes out as it is
+                to += size;
+            }
+        }
+        let mut rest = &out[..to];
+        let coded: Vec<&[u8]> = sizes.iter().map(|&size| rest.split_off(..size).unwrap()).collect();
+        Ok(sorted_payload(&sorted[..n], starts, &coded))
+    }
+    /// Puts the pieces one behind the other, with words replaced and repeats taken out. Returns the size.
+    fn prepare_to_sort(&self, t: &Task, own: Own, to: &mut [u8]) -> usize {
+        let (mut raw, mut tokens) = (Buffer::new(), Buffer::<u8>::new());
+        let mut repeats = lzp::Workspace::default();
+        let mut done = 0;
+        for w in &mut *own {
+            let mut now = self.open(w, &mut raw);
+            let mut narrow = Buffer::new();
+            if t.lane == Lane::Table {
+                // what precedes a value says more about it than what follows
+                tokens.resize(now.len());
+                for (to, from) in tokens.iter_mut().zip(now.iter().rev()) {
+                    *to = *from;
+                }
+                tokens.clear_slack();
+                now = &tokens;
+                w.piece.transform |= REVERSED;
+            } else {
+                now = Self::narrowed(w, now, &mut narrow);
+                if let Some(words) = self.words() {
+                    let _span = trace::span("words");
+                    tokens.resize(Dictionary::bound(now.len()) + SLACK);
+                    let size = unsafe { words.encode(now, w.separators, tokens.mut_ptr()) };
+                    if size < now.len() {
+                        w.piece.transform |= WORDS;
+                        now = &tokens[..size];
+                    }
+                }
+            }
+            let _span = trace::span("repeats");
+            let (at, space) = (to[done..].as_mut_ptr(), &mut repeats);
+            let mut size = unsafe { lzp::encode(now.as_ptr(), now.len(), lzp::LZP_SHORTEST, at, space, true) };
+            if size + size / 256 < now.len() {
+                w.piece.transform |= REPEATS;
+            } else {
+                size = now.len();
+                to[done..done + size].copy_from_slice(now);
+            }
+            w.piece.coded = size as u32;
+            done += size;
+        }
+        Self::let_go(own);
+        done
+    }
+
+    fn matches(&self, t: &Task, own: Own) -> Buffer<u8> {
+        let (mut room, mut n) = (0, 0);
+        // replaced words may take more than there was, until that is noticed
+        for w in &*own {
+            room = room.max(n + Dictionary::bound(w.piece.size as usize));
+            n += w.piece.size as usize;
+        }
+        let mut plain = Buffer::<u8>::with_size(room + SLACK);
+        let mut sides = ByteWriter::new();
+        let n = self.prepare_to_match(t, own, &mut plain, &mut sides);
+        plain[n..n + SLACK].fill(0);
+        let _span = trace::span("matches");
+        let strong = t.way == Way::Strong;
+        let bound = if strong { lz::bound(n) } else { quick::bound(n) };
+        let mut coded = Buffer::<u8>::with_size(bound + SLACK);
+        let (from, to) = (plain.ptr(), coded.mut_ptr());
+        let packed = unsafe {
+            if strong {
+                lz::encode(from, 0, n, &[], lz::Effort::Quick, to, &mut lz::Workspace::default())
+            } else {
+                let mut space = quick::Workspace::default();
+                space.long_table = self.manner.long_table;
+                space.longer_table = self.manner.longer_blocks && t.size > M;
+                space.longest_table = space.longer_table && t.lane != Lane::Text;
+                quick::encode(from, n, to, &mut space)
+            }
+        };
+        matched_payload(&plain[..n], &coded[..packed], &sides)
+    }
+    fn prepare_to_match(&self, t: &Task, own: Own, to: &mut [u8], sides: &mut ByteWriter) -> usize {
+        let (mut raw, mut narrow) = (Buffer::new(), Buffer::new());
+        let mut done = 0;
+        for w in &mut *own {
+            let now = self.open(w, &mut raw);
+            let now = Self::narrowed(w, now, &mut narrow);
+            let to = &mut to[done..];
+            let mut size = now.len();
+            let mut there = false; // whether `to` has it already
+            if t.lane == Lane::Text {
+                if let Some(words) = self.words() {
+                    let _span = trace::span("words");
+                    let k = unsafe { words.encode(now, w.separators, to.as_mut_ptr()) };
+                    if k < size {
+                        size = k;
+                        w.piece.transform |= WORDS;
+                        there = true;
+                    }
+                }
+            } else if t.lane == Lane::Code {
+                {
+                    let _span = trace::span("find code");
+                    Pieces::find_code(now, self.p.place_in_file(&w.piece), &mut w.regions);
+                }
+                if !w.regions.is_empty() {
+                    let _span = trace::span("filter");
+                    let _lasting = outside(); // others will use it after this task
+                    let filter = &mut *self.filters.take();
+                    unsafe { filter.encoder.encode(now, &w.regions, &mut filter.main, &mut filter.side) };
+                    size = filter.main.len(); // never more than the data was
+                    to[..size].copy_from_slice(&filter.main);
+                    w.piece.transform = CODE;
+                    there = true;
+                    sides.sized(&filter.side);
+                }
+            }
+            if !there {
+                to[..size].copy_from_slice(now);
+            }
+            w.piece.coded = size as u32;
+            done += size;
+        }
+        Self::let_go(own);
+        done
+    }
+
+    fn predict(&self, w: &mut Work) -> Res<Buffer<u8>> {
+        let mut raw = Buffer::new();
+        let bytes = self.open(w, &mut raw);
+        let _span = trace::span("samples");
+        // The sample was taken somewhere in the middle: where the first number begins shows here. What the pieces have agreed
+        // on stays.
+        let mut shape = w.shape.unwrap();
+        if let Some(here) = samples::guess(bytes)
+            && (here.width, here.channels, here.big) == (shape.width, shape.channels, shape.big)
+        {
+            shape.skip = here.skip;
+            if shape.row == 0 {
+                shape.row = here.row;
+            }
+        }
+        let payload = samples_payload(bytes, &shape, &mut Buffer::new(), &mut samples::Workspace::default());
+        w.owner = None;
+        w.piece.coded = w.piece.size;
+        payload
+    }
+
+    fn store_as_it_is(&self, t: &Task, own: Own) -> Buffer<u8> {
+        let _span = trace::span("stored");
+        let _lasting = outside();
+        let (mut payload, mut room) = (Buffer::<u8>::with_size(t.size as usize), Buffer::new());
+        let mut done = 0;
+        for w in &mut *own {
+            w.piece.coded = w.piece.size;
+            let to = &mut payload[done..done + w.piece.size as usize];
+            match self.read {
+                Some(read) if w.leaf.is_none() => self.copy(read, w.piece.offset, to),
+                _ => to.copy_from_slice(self.open(w, &mut room)),
+            }
+            done += to.len();
+        }
+        Self::let_go(own);
+        payload
+    }
+
+    // ---- checksums of what comes from a file
+
+    /// Finds a piece in every leaf that has none yet: whoever reads that one reads the rest of the leaf as well. `least`:
+    /// how much of the leaf the piece must have.
+    fn assign_leaves(&self, works: &mut [Work], least: u32, done: &mut [bool]) {
+        if done.is_empty() {
+            return;
+        }
+        let mut best = heap::filled((0, 0), done.len()); // piece and size
+        for (i, w) in works.iter().enumerate() {
+            let x = &w.piece;
+            let begin = self.p.live.raw_at(x.offset);
+            let last = self.p.live.raw_at(x.offset + u64::from(x.size) - 1);
+            let leaf = begin as usize / HASH_LEAF;
+            // it has to lie there in one piece
+            if last - begin != u64::from(x.size) - 1 || last as usize / HASH_LEAF != leaf {
+                continue;
+            }
+            if x.size > best[leaf].1 {
+                best[leaf] = (i, x.size);
+            }
+        }
+        for (leaf, (i, size)) in best.into_iter().enumerate() {
+            if !done[leaf] && size != 0 && size >= least {
+                works[i].leaf = Some(leaf);
+                done[leaf] = true;
+            }
+        }
+    }
+    fn hash(&self, leaf: usize) {
+        self.begin(1);
+        let _span = trace::span("hash");
+        if let Some(read) = self.read {
+            let arena = self.arenas.take();
+            let _use = unsafe { arena.enter() };
+            self.read_leaf(read, leaf, &mut Buffer::new());
+        }
+    }
+
+    // ---- everything together
+
+    /// Makes some checksums and then the blocks of a plan, the longest first.
+    fn carry_out(&self, mut plan: Plan, slot: Slot, priority: Priority, owner: Arc<Owner>, leaves: &[usize]) -> Res {
+        plan.put_in_order();
+        let blocks = plan.tasks.len();
+        self.p.sequence.expect(slot, blocks)?;
+
+        // from here on only the pieces that still need the group's memory keep it
+        for w in &mut plan.works {
+            w.owner = Some(owner.clone());
+        }
+        drop(owner);
+        let works = Apart::new(&mut plan.works);
+        self.p.job.pool.each_apart(blocks + leaves.len(), priority, |i| {
+            if let Some(&leaf) = leaves.get(i) {
+                self.hash(leaf);
+                return Ok(());
+            }
+            let i = i - leaves.len();
+            let t = &plan.tasks[i];
+            // every piece belongs to one block
+            let own = unsafe { works.part(t.first, t.last - t.first) };
+            self.make(t, plan.places[i], own, slot)
+        })
+    }
+
+    fn run(
+        &self, from: &RawGroup, survey: &Survey, owner: Arc<Owner>, view: Option<Arc<Owner>>,
+        dictionary: Aside<'_, Dictionary>,
+    ) -> Res {
+        let p = self.p;
+        self.arenas.expect(1 << 20); // so that none is given up before it is known how many it takes
+        let (plain, binary): (Vec<Extent>, Vec<Extent>) = p.extents(survey).into_iter().partition(|e| e.look.is_text());
+        let amount: u64 = plain.iter().map(|e| e.size).sum();
+        // More text than that is sorted, unless LZ is far ahead on it.
+        let mut little = self.manner.strong && from.alone && amount != 0;
+        if little && amount > PATIENCE.text.load(Ordering::Relaxed) {
+            little = self.matches_far_ahead(&plain)?;
+        }
+        // What had to be tried first goes before the rest, because it is worked on before the rest as well.
+        const TRIED: Slot = Slot::Table;
+        const CERTAIN: Slot = Slot::Code;
+        // one stream of its own blocks, which may copy from each other: nothing else goes into this slot
+        const PROGRAMS: Slot = Slot::Samples;
+        for slot in Slot::ALL {
+            if !matches!(slot, Slot::Dictionary | Slot::Text | TRIED | CERTAIN)
+                && (slot != PROGRAMS || self.programs.is_none())
+                && (slot != Slot::MatchedText || !little)
+            {
+                p.sequence.expect(slot, 0)?;
+            }
+        }
+        let mut text = Plan::default();
+        if little {
+            for e in &plain {
+                self.cut(e, (amount / 32).clamp(M / 2, M), &mut text.works);
+            }
+            p.look_closer(&mut text.works, survey);
+        } else {
+            text = self.plan_text(&plain, survey);
+        }
+        let mut done = heap::filled(false, self.leaves.len());
+        self.assign_leaves(&mut text.works, HASH_LEAF as u32 / 2, &mut done);
+        let mut blocks = text.tasks.len();
+        let gap = text.tasks.is_empty();
+        std::thread::scope(|scope| {
+            // Text takes longest, so it goes before everything else as soon as its words are known.
+            let kept = owner.clone();
+            let texts = Aside::new(scope, move || {
+                let found = dictionary.get()?;
+                let words = self.words.get_or_init(|| found);
+                std::thread::scope(|scope| {
+                    let other = Aside::new(scope, || put_dictionary(words, p.sequence))?;
+                    let done = if little {
+                        self.make_little_text(text.works, words, kept)
+                    } else {
+                        self.carry_out(text, Slot::Text, Priority::High, kept, &[])
+                    };
+                    done.and(other.get())
+                })
+            })?;
+            // Without text, most threads would have to wait while samples are tried. But programs need no trial, so they can
+            // begin.
+            let mut early = None;
+            let mut begin_early = |mut plan: Plan| {
+                if plan.tasks.is_empty() {
+                    return p.sequence.expect(CERTAIN, 0);
+                }
+                self.assign_leaves(&mut plan.works, 0, &mut done);
+                blocks += plan.tasks.len();
+                self.filters.expect(plan.tasks.len());
+                let owner = owner.clone();
+                let work = move || self.carry_out(plan, CERTAIN, Priority::Normal, owner, &[]);
+                early = Some(Aside::new(scope, work)?);
+                Ok(())
+            };
+            if !gap {
+                p.sequence.expect(CERTAIN, 0)?;
+            }
+            let mut others = self.plan_binary(&binary, survey, if gap { Some(&mut begin_early) } else { None })?;
+            drop(view);
+            self.assign_leaves(&mut others.works, 0, &mut done);
+            let leaves: Vec<usize> = heap::gather((0..done.len()).filter(|&i| !done[i]));
+            // Whoever finds nothing more to do gives its memory back. If that was left to the end, one thread would have to do
+            // it for all of them.
+            self.begin(UNKNOWN - (blocks + others.tasks.len() + leaves.len()) as i64);
+            if from.last {
+                self.arenas.expect_at_most(self.to_begin.load(Ordering::Acquire).max(0) as usize);
+            }
+            self.filters.expect(others.tasks.len());
+            let priority = if gap { Priority::High } else { Priority::Normal };
+            let set = self.programs.as_ref().map(|x| core::mem::take(&mut *x.lock().unwrap_or_else(|e| e.into_inner())));
+            let programs = match set {
+                Some(mut works) if !works.is_empty() => {
+                    works.sort_by_key(|w| w.piece.offset);
+                    for w in &mut works {
+                        w.owner = Some(owner.clone());
+                    }
+                    Some(Aside::new(scope, move || encode_programs(p, works, &|w| self.bring(w), PROGRAMS))?)
+                }
+                Some(_) => {
+                    p.sequence.expect(PROGRAMS, 0)?;
+                    None
+                }
+                None => None,
+            };
+            let rest = self.carry_out(others, TRIED, priority, owner, &leaves);
+            let rest = rest.and(programs.map_or(Ok(()), Aside::get));
+            let early = early.map_or(Ok(()), Aside::get);
+            texts.get().and(early).and(rest)
+        })
+    }
+    fn make_little_text(&self, mut works: Vec<Work>, words: &Dictionary, owner: Arc<Owner>) -> Res {
+        for w in &mut works {
+            w.owner = Some(owner.clone());
+        }
+        drop(owner);
+        encode_little_text(self.p, works, words, &|w| self.bring(w))
+    }
+    /// The bytes of a piece, for the thorough way.
+    fn bring(&self, w: &mut Work) {
+        let mut room = Buffer::new();
+        let bytes = self.open(w, &mut room);
+        let (at, size) = (bytes.as_ptr(), bytes.len());
+        if room.is_empty() {
+            w.data = Bytes::There(RawBytes::new(at, size));
+        } else {
+            let begin = at as usize - room.ptr() as usize;
+            w.has(room, begin..begin + size);
+        }
+    }
+}
+
+/// `words`: for the text of the group.
+pub fn encode_directly(
+    pieces: &Pieces, from: &RawGroup, owner: Arc<Owner>, view: Option<Arc<Owner>>, survey: &Survey, level: Level,
+    words: Aside<'_, Dictionary>,
+) -> Res {
+    let manner = if level == Level::Fast { FAST } else { STANDARD };
+    // programs take the thorough way while there is little enough of everything for that to cost little time in all
+    let little = from.alone && pieces.raw.len() as u64 <= PATIENCE.packed.load(Ordering::Relaxed);
+    let direct = Direct {
+        programs: (level == Level::Balanced && little).then(Mutex::default),
+        read: from.read,
+        leaves: from.leaves,
+        nearly_done: Some(from.nearly_done),
+        ..Direct::new(pieces, manner, from.space)
+    };
+    direct.run(from, survey, owner, view, words)
+}
+
+/// Packs what hardly shrinks in the quickest way, once more from the group's memory.
+pub fn encode_dense(pieces: &Pieces, works: Vec<Work>, owner: Arc<Owner>) -> Res {
+    let most = M;
+    let mut plan = Plan::default();
+    for w in works {
+        let e = Extent { offset: w.piece.offset, size: w.piece.size.into(), look: w.look, prose: 0 };
+        Pieces::cut(&e, most, &mut plan.works, true);
+    }
+    plan.add_blocks(Way::Quick, Lane::Stored, 0, plan.works.len(), most);
+    let arenas = Stock::new();
+    arenas.expect(plan.tasks.len());
+    Direct::new(pieces, QUICKEST, &arenas).carry_out(plan, Slot::Dense, Priority::Normal, owner, &[])
+}

@@ -1,0 +1,100 @@
+//! How a group is packed: what repeats itself is taken out first, then one of the two ways takes over.
+use core::sync::atomic::Ordering;
+
+use super::classify::Survey;
+use super::direct::encode_directly;
+use super::group::{BlockSink, FilePart, Job, PATIENCE, RawGroup, Repeats};
+use super::index::{Group, LiveMap, Repeat};
+use super::pieces::{Pieces, Sequence, choose_words, least_count};
+use super::repeats::{Reach, RepeatFinder, Ways};
+use super::thorough::{encode_thoroughly, store_all};
+use crate::Level;
+use crate::base::aside::Aside;
+use crate::base::heap::{self, Roomy};
+use crate::base::{Res, trace};
+use crate::codec::text::words::Dictionary;
+
+/// `survey` must have looked at everything, and so must `repeats` unless there is none, which leaves repeats in. `far`: what
+/// earlier groups have already, sorted by target. The result lacks the positions in the stream and in the archive file.
+#[expect(clippy::too_many_arguments)]
+pub fn encode_group(
+    mut from: RawGroup, files: &[FilePart], survey: &Survey, repeats: Option<&RepeatFinder>, far: &[Repeat],
+    level: Level, job: Job, sink: BlockSink,
+) -> Res<Group> {
+    let (raw, owner, view) = (from.bytes, from.owner.take().unwrap(), from.view.take());
+    let remakes = core::mem::take(&mut from.remakes);
+    let pictures = core::mem::take(&mut from.pictures);
+    let formed = !from.thorough && pictures.iter().any(|p| p.kind != super::pictures::PNG);
+    let from = &from;
+    let size = raw.len() as u64;
+    let sequence = Sequence::new(sink, job.pool);
+    let text = survey.text();
+    let copies = std::thread::scope(|scope| -> Res<Vec<Repeat>> {
+        // Nothing depends on both, so they share the time. Whoever counts keeps the data: after an error elsewhere nobody
+        // else might need them any more.
+        let kept = owner.clone();
+        let words = Aside::new(scope, move || {
+            let _kept = kept;
+            if !from.words.is_empty() && !crate::base::ablate::off(crate::base::ablate::WORDS) {
+                let _span = trace::span("dictionary");
+                return Dictionary::build(from.words, survey.every(), least_count(text), job.pool);
+            }
+            if level == Level::Store || crate::base::ablate::off(crate::base::ablate::WORDS) { Ok(Dictionary::default()) } else { unsafe { choose_words(raw, survey, &job) } }
+        })?;
+        let one_stream =
+            from.thorough || (level == Level::Balanced && from.alone && text <= PATIENCE.text.load(Ordering::Relaxed));
+        let ways = Ways {
+            // `Strong` takes more out of text than LZ without mixed literals makes of what is left in. (With one stream
+            // for it, logs of 128 MB are 1.4 % larger than at `Balanced`.)
+            text: if one_stream && level != Level::Strong { Reach::ONE_STREAM } else { Reach::SMALL_BLOCKS },
+            other: if from.thorough { Reach::EVERYTHING } else { Reach::ALONE },
+        };
+        // nobody else copies to or from there
+        let mut closed: Vec<Repeat> = heap::list(far.len() + from.holes.len());
+        closed.extend_from_slice(far);
+        closed.extend_from_slice(from.holes);
+        closed.sort_unstable_by_key(|r| r.to);
+        let mut found = match repeats {
+            Some(x) => unsafe { x.find(raw, files, survey, ways, &closed, job.pool) }?,
+            None => Repeats::default(),
+        };
+        if !closed.is_empty() {
+            found.taken.add_all(&closed);
+            found.taken.sort_unstable_by_key(|r| r.to);
+        }
+        job.done(found.taken.iter().map(|r| r.size).sum());
+
+        // Whatever is neither a file nor a copy was left empty and becomes a hole.
+        let covered = LiveMap::new(&found.taken, size);
+        let mut copies = found.taken;
+        let mut hole = |at: u64, end: u64| {
+            if end > at {
+                let live = covered.live_at(at);
+                covered.each(live, covered.live_at(end) - live, |to, n| {
+                    copies.push(Repeat { to, from: to as i64, size: n })
+                });
+            }
+        };
+        let mut at = 0;
+        for f in files {
+            hole(at, f.offset);
+            at = at.max(f.offset + f.size);
+        }
+        hole(at, size);
+        copies.sort_unstable_by_key(|r| r.to);
+
+        let live = LiveMap::new(&copies, size);
+        let pieces = Pieces { raw, files, live, job, sequence: &sequence, left: &found.left, formed };
+        if level == Level::Store {
+            store_all(&pieces, from.scratch, owner)?;
+        } else if from.thorough {
+            encode_thoroughly(&pieces, from.scratch, survey, level, &words.get()?, owner)?;
+        } else {
+            encode_directly(&pieces, from, owner, view, survey, level, words)?;
+        }
+        Ok(copies)
+    })?;
+    let (blocks, packed) = sequence.into_blocks();
+    let (raw_size, opened) = (size - from.opened, from.opened);
+    Ok(Group { raw_size, opened, size: packed, blocks, repeats: copies, remakes, pictures, ..Default::default() })
+}
